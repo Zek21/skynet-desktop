@@ -2,6 +2,7 @@
 
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const test = require('node:test');
@@ -155,6 +156,10 @@ test('a user-supplied endpoint is SSRF-checked before a key is sent to it', asyn
   const resolve = async (host) => {
     if (host === 'evil.example') return [{ address: '169.254.169.254' }];
     if (host === 'inside.example') return [{ address: '10.0.0.5' }];
+    if (host === 'mapped-metadata.example') return [{ address: '::ffff:169.254.169.254' }];
+    if (host === 'mapped-rfc1918.example') return [{ address: '::ffff:c0a8:0101' }];
+    if (host === 'mapped-cgnat.example') return [{ address: '0:0:0:0:0:ffff:6440:0001' }];
+    if (host === 'mixed.example') return [{ address: '127.0.0.1' }, { address: '93.184.216.34' }];
     return [{ address: '160.79.104.10' }];
   };
   assert.equal((await portable.checkEndpointUrl('http://169.254.169.254', { resolve })).ok, false);
@@ -162,12 +167,126 @@ test('a user-supplied endpoint is SSRF-checked before a key is sent to it', asyn
   const inside = await portable.checkEndpointUrl('https://inside.example', { resolve });
   assert.equal(inside.ok, false);
   assert.match(inside.reason, /private address/);
+  for (const host of ['mapped-metadata.example', 'mapped-rfc1918.example', 'mapped-cgnat.example']) {
+    const mapped = await portable.checkEndpointUrl(`https://${host}`, { resolve });
+    assert.equal(mapped.ok, false, `${host} must not bypass the private-address gate`);
+    assert.match(mapped.reason, host === 'mapped-metadata.example' ? /metadata/ : /private address/);
+  }
+  assert.equal((await portable.checkEndpointUrl('https://[::ffff:a9fe:a9fe]/', { resolve })).ok, false);
+  for (const url of [
+    'http://[::ffff:169.254.169.254]/',
+    'https://evil.example',
+    'https://metadata.google.internal.',
+    'https://[::ffff:100.100.100.200]/',
+    'https://[fd00:ec2::254]/',
+  ]) {
+    const metadata = await portable.checkEndpointUrl(url, { resolve, allowLocal: true });
+    assert.equal(metadata.ok, false, `${url} must remain forbidden when local servers are allowed`);
+    assert.match(metadata.reason, /metadata/);
+  }
+  assert.equal(portable.isPrivateAddress('::ffff:10.0.0.1'), true);
+  assert.equal(portable.isPrivateAddress('::ffff:c0a8:0101'), true);
+  assert.equal(portable.isPrivateAddress('::ffff:6440:0001'), true);
+  assert.equal(portable.isPrivateAddress('::ffff:0808:0808'), false);
   // Declared local servers are the ONE way a private address is permitted.
   const declared = await portable.checkEndpointUrl('http://127.0.0.1:11434', { resolve, allowLocal: true });
   assert.equal(declared.ok, true);
+  const mixed = await portable.checkEndpointUrl('http://mixed.example:11434', { resolve, allowLocal: true });
+  assert.equal(mixed.ok, false);
+  assert.match(mixed.reason, /mixes private and public/);
   assert.equal((await portable.checkEndpointUrl('https://api.anthropic.com', { resolve })).ok, true);
   // http to a public host would put the key on the wire in clear text.
   assert.equal((await portable.checkEndpointUrl('http://api.anthropic.com', { resolve })).ok, false);
+});
+
+test('credential requests connect only to the address set that passed validation', async () => {
+  let firstHits = 0;
+  let secondHits = 0;
+  const firstServer = http.createServer((request, response) => {
+    firstHits += 1;
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ host: request.headers.host, peer: 'first' }));
+  });
+  await new Promise((resolve) => firstServer.listen(0, '127.0.0.1', resolve));
+  const port = firstServer.address().port;
+  const secondServer = http.createServer((_request, response) => {
+    secondHits += 1;
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.end(JSON.stringify({ peer: 'second' }));
+  });
+  await new Promise((resolve) => secondServer.listen(port, '127.0.0.2', resolve));
+  try {
+    const result = await portable.requestPinnedEndpoint(`http://unresolvable.invalid:${port}/models`, {
+      allowLocal: true,
+      resolve: async () => [{ address: '127.0.0.1' }],
+      timeoutMs: 2000,
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(result.resolved, ['127.0.0.1']);
+    assert.equal(JSON.parse(result.body).host, `unresolvable.invalid:${port}`);
+    const second = await portable.requestPinnedEndpoint(`http://unresolvable.invalid:${port}/models`, {
+      allowLocal: true,
+      resolve: async () => [{ address: '127.0.0.2' }],
+      timeoutMs: 2000,
+    });
+    assert.equal(JSON.parse(second.body).peer, 'second');
+    assert.equal(firstHits, 1, 'the second validation must not reuse the first request socket');
+    assert.equal(secondHits, 1);
+  } finally {
+    await Promise.all([
+      new Promise((resolve) => firstServer.close(resolve)),
+      new Promise((resolve) => secondServer.close(resolve)),
+    ]);
+  }
+});
+
+test('pinned lookup returns the complete validated shape when Node requests all addresses', async () => {
+  const addresses = [
+    { address: '192.0.2.10', family: 4 },
+    { address: '2001:db8::10', family: 6 },
+  ];
+  const lookup = portable.pinnedAddressLookup(addresses);
+  const all = await new Promise((resolve, reject) => {
+    lookup('example.test', { all: true }, (error, rows) => error ? reject(error) : resolve(rows));
+  });
+  assert.deepEqual(all, addresses);
+  const ipv6 = await new Promise((resolve, reject) => {
+    lookup('example.test', { all: true, family: 6 }, (error, rows) => error ? reject(error) : resolve(rows));
+  });
+  assert.deepEqual(ipv6, [{ address: '2001:db8::10', family: 6 }]);
+});
+
+test('credential request deadline is absolute even while a peer trickles bytes', async () => {
+  let interval = null;
+  let endTimer = null;
+  const server = http.createServer((_request, response) => {
+    response.writeHead(200, { 'Content-Type': 'application/json' });
+    response.write('{');
+    interval = setInterval(() => response.write(' '), 100);
+    endTimer = setTimeout(() => response.end('}'), 2200);
+    response.on('close', () => {
+      clearInterval(interval);
+      clearTimeout(endTimer);
+    });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const port = server.address().port;
+  const started = Date.now();
+  try {
+    await assert.rejects(
+      portable.requestPinnedEndpoint(`http://slow.invalid:${port}/models`, {
+        allowLocal: true,
+        resolve: async () => [{ address: '127.0.0.1' }],
+        timeoutMs: 1000,
+      }),
+      /absolute deadline/,
+    );
+    assert.ok(Date.now() - started < 1800, 'continuous bytes must not extend the total deadline');
+  } finally {
+    clearInterval(interval);
+    clearTimeout(endTimer);
+    await new Promise((resolve) => server.close(resolve));
+  }
 });
 
 test('a stored key is masked and never returned in the public shape', () => {

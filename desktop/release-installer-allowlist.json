@@ -1,0 +1,9 @@
+{
+  "schema": "skynet_desktop_installer_allowlist/2",
+  "productName": "Skynet Desktop",
+  "version": "0.1.3",
+  "distributionMode": "unsigned",
+  "installerName": "Skynet-Desktop-Setup-0.1.3-x64.exe",
+  "sourceDigest": "0c5d6e828e7ad68a7e38f0107339658ca05c538eba7eeadd8a5f618cf0c33b5b",
+  "wrapperConfigDigest": "eb523503911139e59a7cb3736728b1b1bc27f2d6d67f48ec592d57a415140205"
+}

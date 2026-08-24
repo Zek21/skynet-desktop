@@ -74,9 +74,41 @@ EXPECTED_ASAR_MEMBERS = frozenset({"package.json", *SOURCE_MEMBERS})
 REQUIRED_INSTALLER_ENTRIES = {
     APPLICATION_NAME,
     "resources/app.asar",
+    "resources/capabilities/chrome_cdp.py",
+    "resources/capabilities/chrome_cdp_pipe.cjs",
     "chrome_100_percent.pak",
     "LICENSES.chromium.html",
     "v8_context_snapshot.bin",
+}
+EXPECTED_INSTALLER_EXTRA_RESOURCES = [
+    {"from": "../tools/chrome_bridge/cdp.py", "to": "capabilities/chrome_cdp.py"},
+    {"from": "../tools/chrome_bridge/cdp_pipe.cjs", "to": "capabilities/chrome_cdp_pipe.cjs"},
+]
+INSTALLER_CAPABILITY_CONTRACT = {
+    "schema": "skynet.desktop.provisioning/2",
+    "capabilityRoot": "resources/capabilities",
+    "pillowVersion": "12.3.0",
+    "connector": {
+        "source": "../tools/chrome_bridge/cdp.py",
+        "installedName": "chrome_cdp.py",
+        "sha256": "efa5aff2aa3426c0ba127110825cce9629aaeb7d5569264dc78db26c1fb5a97b",
+    },
+    "pipeConnector": {
+        "source": "../tools/chrome_bridge/cdp_pipe.cjs",
+        "installedName": "chrome_cdp_pipe.cjs",
+        "sha256": "f2ec4105e60ac5f770431873f8ec059653074e23cc36703a586cd9612a49e352",
+    },
+    "attachTransport": {
+        "mode": "tcp",
+        "port": 0,
+        "userDataDir": "%LOCALAPPDATA%\\Skynet\\ChromeAttach\\Active",
+        "disclosedRisk": "same_user_devtoolsactiveport_polling",
+    },
+    "ownedTransport": {
+        "mode": "pipe",
+        "smokeMethod": "Browser.getVersion",
+        "profileRoot": "%LOCALAPPDATA%\\Skynet\\ChromePipe",
+    },
 }
 # Files electron-builder adds to the packaged tree that are NOT part of the Electron
 # runtime. Each is pinned to the exact bytes shipped by the electron-builder NSIS
@@ -89,7 +121,7 @@ ELECTRON_BUILDER_EXPECTED_EXTRAS = {
 
 # The ONE acceptable byte sequence for desktop/package-lock.json. Reviewing a 64-character
 # digest is possible through the advisor channel; rendering the 127,433-byte file is not.
-PINNED_PACKAGE_LOCK_SHA256 = "67e5bff509e4a1fb30474b512157bdc6976970803025ce074bdcc1514ea78125"
+PINNED_PACKAGE_LOCK_SHA256 = "0e6d9ad0582147244b52e841be9c2fd90eb344ffd6045e6183a2d93b090e267b"
 
 PINNED_NPM_ARTIFACTS = {
     "electron": {
@@ -247,7 +279,12 @@ def _package_contract_errors(package: dict[str, Any]) -> list[str]:
         "packaged_file_allowlist_mismatch": build.get("files") == [
             "main.js", "preload.js", "lib/**/*", "renderer/**/*", "build/**/*"
         ],
-        "extra_resources_forbidden": build.get("extraResources", []) == [],
+        "extra_resources_mismatch": (
+            build.get("extraResources") == EXPECTED_INSTALLER_EXTRA_RESOURCES
+        ),
+        "installer_capability_contract_mismatch": (
+            policy.get("installerCapabilities") == INSTALLER_CAPABILITY_CONTRACT
+        ),
         "executable_name_mismatch": win.get("executableName") == "Skynet Desktop",
         "windows_target_mismatch": win.get("target") == ["nsis"],
         "shortcut_name_mismatch": nsis.get("shortcutName") == "Skynet Desktop",
@@ -1209,6 +1246,30 @@ def _tree_manifest_sha256(files: dict[str, str]) -> str:
     ).hexdigest()
 
 
+def _declared_installer_capability_files(policy: dict[str, Any]) -> dict[str, str]:
+    contract = policy.get("installerCapabilities")
+    if not isinstance(contract, dict):
+        return {}
+    root = str(contract.get("capabilityRoot") or "").replace("\\", "/").strip("/")
+    if not root or root.startswith("../") or "/../" in f"/{root}/":
+        return {}
+    files: dict[str, str] = {}
+    for key in ("connector", "pipeConnector"):
+        descriptor = contract.get(key)
+        if not isinstance(descriptor, dict):
+            return {}
+        installed_name = str(descriptor.get("installedName") or "")
+        sha256 = str(descriptor.get("sha256") or "").casefold()
+        if (
+            not installed_name
+            or Path(installed_name).name != installed_name
+            or not re.fullmatch(r"[0-9a-f]{64}", sha256)
+        ):
+            return {}
+        files[f"{root}/{installed_name}"] = sha256
+    return files
+
+
 def verify_electron_runtime_identity(application: Path, policy: dict[str, Any]) -> dict[str, Any]:
     reference_root = DESKTOP_ROOT / "node_modules" / "electron" / "dist"
     reference_exe = reference_root / "electron.exe"
@@ -1229,7 +1290,8 @@ def verify_electron_runtime_identity(application: Path, policy: dict[str, Any]) 
     application_files, application_directories = _tree_snapshot(application_root)
     excluded_reference = {"electron.exe", "LICENSE", "resources/default_app.asar", "version"}
     common_runtime = set(reference_files) - excluded_reference
-    expected_application_files = common_runtime | {
+    capability_files = _declared_installer_capability_files(policy)
+    expected_application_files = common_runtime | set(capability_files) | {
         APPLICATION_NAME,
         "LICENSE.electron.txt",
         "resources/app.asar",
@@ -1247,6 +1309,10 @@ def verify_electron_runtime_identity(application: Path, policy: dict[str, Any]) 
     mismatched = sorted(
         name for name in common_runtime
         if name in application_files and application_files[name] != reference_files[name]
+    )
+    mismatched.extend(
+        name for name, expected_hash in capability_files.items()
+        if name in application_files and application_files[name] != expected_hash
     )
     if application_files.get("LICENSE.electron.txt") != reference_files.get("LICENSE"):
         mismatched.append("LICENSE.electron.txt")
@@ -1270,6 +1336,7 @@ def verify_electron_runtime_identity(application: Path, policy: dict[str, Any]) 
         "reference_directory_count": len(reference_directories),
         "application_file_count": len(application_files),
         "application_directory_count": len(application_directories),
+        "capability_files": capability_files,
         "pe_identity": pe_identity,
         "section_binding_ok": section_binding_ok,
         "missing": missing,
@@ -2263,8 +2330,15 @@ def installed_nsis_payload(installer: Path, policy: dict[str, Any]) -> Iterator[
         try:
             completed = subprocess.run(
                 [str(installer), "/S", f"/D={install_root}"],
-                capture_output=True,
-                text=True,
+                # Never capture installer pipes here. NSIS runAfterFinish launches
+                # the app, and descendants can inherit those handles after the
+                # installer exits. subprocess.communicate then waits forever for
+                # EOF and reports a false installer timeout. DEVNULL is a stable
+                # non-pipe sink and the audit derives success from return code,
+                # installed bytes, shell state, UI, and capability effects.
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                stdin=subprocess.DEVNULL,
                 timeout=240,
                 check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -2379,8 +2453,9 @@ def _strict_uninstall_verification(
         )
     uninstall = subprocess.run(
         [str(value) for value in registered_quiet_command],
-        capture_output=True,
-        text=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         timeout=240,
         check=False,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -2389,7 +2464,11 @@ def _strict_uninstall_verification(
     if uninstall.returncode != 0:
         raise RuntimeError(f"silent NSIS uninstall failed ({uninstall.returncode})")
     uninstall_state: dict[str, Any] = {}
-    deadline = time.monotonic() + 30
+    # NSIS can finish removing its files before the uninstall registry row and
+    # Start Apps catalog converge.  Poll the independently observed shell state
+    # long enough for that asynchronous Windows cleanup, without accepting any
+    # residual entry.
+    deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         shell_state = _powershell_shell_state(shortcut_name)
         uninstall_state = {
@@ -2406,6 +2485,25 @@ def _strict_uninstall_verification(
         if uninstall_state["ok"]:
             break
         time.sleep(0.5)
+    shell_removed = bool(
+        uninstall_state.get("shortcuts_removed")
+        and uninstall_state.get("uninstall_registry_removed")
+        and uninstall_state.get("start_app_catalog_removed")
+    )
+    if shell_removed and install_root.is_dir():
+        # The NSIS self-deleting uninstaller can leave only its now-empty audit
+        # directory behind on Windows.  Prove it is empty, then remove precisely
+        # that TemporaryDirectory child.  Any remaining byte still fails closed.
+        try:
+            install_root.rmdir()
+            uninstall_state["empty_install_root_removed_by_audit"] = True
+            uninstall_state["install_root_removed"] = not install_root.exists()
+            uninstall_state["ok"] = all(
+                value for key, value in uninstall_state.items()
+                if key not in {"ok", "shell_state", "empty_install_root_removed_by_audit"}
+            )
+        except OSError:
+            uninstall_state["empty_install_root_removed_by_audit"] = False
     if not uninstall_state.get("ok"):
         # The uninstaller can leave a shortcut behind even when it removed the registry
         # entry and the catalog entry. Sweep only what points into the audited root, then
@@ -2430,6 +2528,97 @@ def _strict_uninstall_verification(
         raise RuntimeError(f"NSIS uninstall left installed state behind: {uninstall_state}")
 
 
+def verify_installed_capabilities(
+    application: Path, policy: dict[str, Any]
+) -> dict[str, Any]:
+    contract = policy.get("installerCapabilities")
+    if not isinstance(contract, dict):
+        return {"ok": False, "errors": ["installer_capability_contract_missing"]}
+    capability_root = application.parent / Path(str(contract.get("capabilityRoot") or ""))
+    command = [
+        sys.executable,
+        str(ROOT / "tools" / "skynet_installer_capabilities.py"),
+        "--json",
+        "--gate",
+        "--capability-root",
+        str(capability_root),
+        "--application",
+        str(application),
+    ]
+    try:
+        completed = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        report = json.loads(completed.stdout or "{}")
+    except (OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        return {
+            "ok": False,
+            "command": command,
+            "errors": [f"installer_capability_gate_failed:{type(exc).__name__}:{exc}"],
+        }
+    summary = report.get("summary") if isinstance(report, dict) else {}
+    required = set(summary.get("required") or []) if isinstance(summary, dict) else set()
+    expected_required = {
+        "vision", "cdp_attach", "cdp_pipe", "cdp_connector", "cdp_pipe_connector"
+    }
+    ok = bool(
+        completed.returncode == 0
+        and isinstance(summary, dict)
+        and summary.get("ready") is True
+        and required == expected_required
+    )
+    return {
+        "ok": ok,
+        "returncode": completed.returncode,
+        "command": command,
+        "capability_root": str(capability_root),
+        "report": report,
+        "stderr": (completed.stderr or "")[-2000:],
+        "errors": [] if ok else ["installer_capability_effects_not_proven"],
+    }
+
+
+def verify_installer_capability_cleanup(policy: dict[str, Any]) -> dict[str, Any]:
+    local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+    appdata = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    roots = [local / "Skynet" / "ChromeAttach", local / "Skynet" / "ChromePipe"]
+    shortcut = (
+        appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs"
+        / "Skynet Safe CDP Browser.lnk"
+    )
+    errors: list[str] = []
+    try:
+        rows = _windows_process_rows()
+        owned_tokens = [str(path).casefold() for path in roots]
+        owned_processes = [
+            row["pid"] for row in rows
+            if any(token in row.get("command_line", "").casefold() for token in owned_tokens)
+        ]
+    except Exception as exc:
+        owned_processes = []
+        errors.append(f"owned_chrome_process_probe_failed:{type(exc).__name__}:{exc}")
+    residual_roots = [str(path) for path in roots if path.exists()]
+    if residual_roots:
+        errors.append("owned_chrome_profile_roots_remain")
+    if shortcut.exists():
+        errors.append("safe_cdp_start_menu_shortcut_remains")
+    if owned_processes:
+        errors.append("owned_chrome_processes_remain")
+    return {
+        "ok": not errors,
+        "residual_profile_roots": residual_roots,
+        "shortcut": str(shortcut),
+        "shortcut_exists": shortcut.exists(),
+        "owned_process_ids": owned_processes,
+        "errors": errors,
+    }
+
+
 def evaluate_release(
     installer: Path,
     application: Path,
@@ -2444,6 +2633,8 @@ def evaluate_release(
     package_lock: dict[str, Any] | None = None,
     installer_allowlist_record: tuple[dict[str, Any], str] | None = None,
     installer_receipt_finder: Callable[[str], dict[str, Any]] = _find_committed_allowlist_receipt,
+    capability_verifier: Callable[[Path, dict[str, Any]], dict[str, Any]] = verify_installed_capabilities,
+    capability_cleanup_verifier: Callable[[dict[str, Any]], dict[str, Any]] = verify_installer_capability_cleanup,
 ) -> dict[str, Any]:
     policy = package.get("skynetRelease") if isinstance(package.get("skynetRelease"), dict) else {}
     distribution_mode = str(policy.get("distributionMode") or "")
@@ -2518,6 +2709,8 @@ def evaluate_release(
     identity: dict[str, Any] = {}
     ui_audit: dict[str, Any] = {}
     install_audit: dict[str, Any] = {}
+    capability_audit: dict[str, Any] = {}
+    capability_cleanup_audit: dict[str, Any] = {}
     try:
         with extraction_context(installer, policy) as extracted:
             embedded_result = _evaluate_artifact(
@@ -2573,6 +2766,10 @@ def evaluate_release(
         # Record WHY it did not run. An empty dict cannot be told apart from "ran and found nothing".
         install_audit = {"ok": False, "ran": False, "blocked_by": blocking_errors}
         ui_audit = {"ok": False, "ran": False, "blocked_by": blocking_errors}
+        capability_audit = {"ok": False, "ran": False, "blocked_by": blocking_errors}
+        capability_cleanup_audit = {
+            "ok": False, "ran": False, "blocked_by": blocking_errors
+        }
     else:
         try:
             with install_context(installer, policy) as installed:
@@ -2587,12 +2784,16 @@ def evaluate_release(
                     allowed_extra=set(uninstaller_paths),
                 )
                 ui_audit = ui_auditor(Path(installed["application"]), policy)
+                capability_audit = capability_verifier(
+                    Path(installed["application"]), policy
+                )
                 install_audit = {
                     "installer_returncode": installed.get("installer_returncode"),
                     "installed_application_sha256": _sha256(Path(installed["application"])),
                     "loose_application_sha256": _sha256(application),
                     "installed_tree": installed_tree,
                     "install_shell": installed.get("install_shell"),
+                    "installer_capabilities": capability_audit,
                 }
                 if install_audit["installed_application_sha256"] != install_audit["loose_application_sha256"]:
                     errors.append("installed_application_hash_mismatch")
@@ -2600,8 +2801,14 @@ def evaluate_release(
                     errors.append("installed_payload_tree_mismatch")
                 if not ui_audit.get("ok"):
                     errors.append("installed_electron_ui_launch_audit_failed")
+                if not capability_audit.get("ok"):
+                    errors.append("installer_capabilities_smoke_failed")
             install_audit["uninstaller_returncode"] = installed.get("uninstaller_returncode")
             install_audit["uninstall_verification"] = installed.get("uninstall_verification")
+            capability_cleanup_audit = capability_cleanup_verifier(policy)
+            install_audit["installer_capability_cleanup"] = capability_cleanup_audit
+            if not capability_cleanup_audit.get("ok"):
+                errors.append("installer_capability_cleanup_failed")
         except Exception as exc:
             ui_audit = {"ok": False, "detail": str(exc)[:1000]}
             errors.append("nsis_install_launch_uninstall_audit_failed")
@@ -2619,6 +2826,8 @@ def evaluate_release(
         "payload_binding": payload,
         "electron_identity": identity,
         "nsis_install_audit": install_audit,
+        "installer_capabilities_audit": capability_audit,
+        "installer_capability_cleanup_audit": capability_cleanup_audit,
         "ui_launch_audit": ui_audit,
         "errors": errors,
     }
@@ -2657,7 +2866,18 @@ def main() -> int:
     return 0 if result.get("ok") else 1
 
 
+def cli(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args in (["-h"], ["--help"]):
+        print("usage: skynet_desktop_release_gate.py [--audit-job-wrapper APPLICATION PORT PROFILE HANDSHAKE NONCE]")
+        return 0
+    if args and args[0] == "--audit-job-wrapper":
+        return _audit_job_wrapper_main(args[1:])
+    if args:
+        print(f"error: unrecognized arguments: {' '.join(args)}", file=sys.stderr)
+        return 2
+    return main()
+
+
 if __name__ == "__main__":
-    if len(sys.argv) > 1 and sys.argv[1] == "--audit-job-wrapper":
-        raise SystemExit(_audit_job_wrapper_main(sys.argv[2:]))
-    raise SystemExit(main())
+    raise SystemExit(cli())

@@ -1,7 +1,7 @@
 {
   "name": "skynet-desktop",
   "productName": "Skynet Desktop",
-  "version": "0.1.1",
+  "version": "0.1.3",
   "description": "Skynet desktop app — the fleet cockpit as a native window, not a terminal and not a browser tab.",
   "main": "main.js",
   "private": true,
@@ -28,7 +28,33 @@
     "expectedWindowTitle": "Skynet",
     "requiredUiUrlSuffix": "/renderer/index.html",
     "shortcutName": "Skynet Desktop",
-    "appUserModelId": "ai.skynet.desktop"
+    "appUserModelId": "ai.skynet.desktop",
+    "installerCapabilities": {
+      "schema": "skynet.desktop.provisioning/2",
+      "capabilityRoot": "resources/capabilities",
+      "pillowVersion": "12.3.0",
+      "connector": {
+        "source": "../tools/chrome_bridge/cdp.py",
+        "installedName": "chrome_cdp.py",
+        "sha256": "efa5aff2aa3426c0ba127110825cce9629aaeb7d5569264dc78db26c1fb5a97b"
+      },
+      "pipeConnector": {
+        "source": "../tools/chrome_bridge/cdp_pipe.cjs",
+        "installedName": "chrome_cdp_pipe.cjs",
+        "sha256": "f2ec4105e60ac5f770431873f8ec059653074e23cc36703a586cd9612a49e352"
+      },
+      "attachTransport": {
+        "mode": "tcp",
+        "port": 0,
+        "userDataDir": "%LOCALAPPDATA%\\Skynet\\ChromeAttach\\Active",
+        "disclosedRisk": "same_user_devtoolsactiveport_polling"
+      },
+      "ownedTransport": {
+        "mode": "pipe",
+        "smokeMethod": "Browser.getVersion",
+        "profileRoot": "%LOCALAPPDATA%\\Skynet\\ChromePipe"
+      }
+    }
   },
   "build": {
     "appId": "ai.skynet.desktop",
@@ -45,6 +71,16 @@
       "lib/**/*",
       "renderer/**/*",
       "build/**/*"
+    ],
+    "extraResources": [
+      {
+        "from": "../tools/chrome_bridge/cdp.py",
+        "to": "capabilities/chrome_cdp.py"
+      },
+      {
+        "from": "../tools/chrome_bridge/cdp_pipe.cjs",
+        "to": "capabilities/chrome_cdp_pipe.cjs"
+      }
     ],
     "win": {
       "target": [

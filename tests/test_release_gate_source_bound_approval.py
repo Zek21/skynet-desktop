@@ -51,6 +51,16 @@ def source_tree(tmp_path):
     include = tmp_path / "nsis" / "installer.nsh"
     include.parent.mkdir(parents=True, exist_ok=True)
     include.write_text("!macro customInstall\n!macroend\n", encoding="utf-8")
+    # installerCapabilities sources are deliberately outside desktop/, just as
+    # electron-builder resolves the canonical ../tools and ../Skynet mappings.
+    # The wrapper digest now binds these exact bytes, so the fixture must model
+    # that topology instead of silently omitting the new trust surface.
+    tcp = tmp_path.parent / "tools" / "chrome_bridge" / "cdp.py"
+    pipe = tmp_path.parent / "tools" / "chrome_bridge" / "cdp_pipe.cjs"
+    tcp.parent.mkdir(parents=True, exist_ok=True)
+    pipe.parent.mkdir(parents=True, exist_ok=True)
+    tcp.write_bytes((ROOT / "tools" / "chrome_bridge" / "cdp.py").read_bytes())
+    pipe.write_bytes((ROOT / "tools" / "chrome_bridge" / "cdp_pipe.cjs").read_bytes())
     return tmp_path
 
 
@@ -120,6 +130,17 @@ def test_a_changed_install_time_script_is_rejected(source_tree, tmp_path):
 
     assert result["ok"] is False
     assert "installer_wrapper_config_not_approved" in result["errors"]
+
+
+def test_a_changed_external_capability_source_is_rejected(source_tree, tmp_path):
+    """extraResources bytes are wrapper inputs even though they stay outside ASAR."""
+    package = fixture_package()
+    _allowlist(package, source_tree)
+    pipe = source_tree.parent / "tools" / "chrome_bridge" / "cdp_pipe.cjs"
+    pipe.write_bytes(pipe.read_bytes() + b"\n// tampered")
+
+    with pytest.raises(RuntimeError, match="source hash mismatch"):
+        _allowlist(package, source_tree)
 
 
 def test_a_changed_build_config_is_rejected(source_tree, tmp_path):

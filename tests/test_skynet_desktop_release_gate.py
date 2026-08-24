@@ -38,6 +38,30 @@ PUBLISHER = "Example Publisher LLC"
 THUMBPRINT = "A" * 40
 
 
+def test_cli_help_and_unknown_args_never_run_release(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(gate, "main", lambda: calls.append("main") or 0)
+
+    assert gate.cli(["--help"]) == 0
+    assert calls == []
+    assert "usage: skynet_desktop_release_gate.py" in capsys.readouterr().out
+
+    assert gate.cli(["--not-a-real-option"]) == 2
+    assert calls == []
+    assert "unrecognized arguments" in capsys.readouterr().err
+
+
+def test_cli_preserves_audit_job_wrapper_route(monkeypatch):
+    observed = []
+    monkeypatch.setattr(
+        gate, "_audit_job_wrapper_main",
+        lambda args: observed.append(list(args)) or 7,
+    )
+
+    assert gate.cli(["--audit-job-wrapper", "app.exe", "9444"]) == 7
+    assert observed == [["app.exe", "9444"]]
+
+
 def signature(**overrides):
     value = {
         "status": "Valid",
@@ -84,6 +108,9 @@ def package(**policy_overrides):
         "requiredUiUrlSuffix": "/renderer/index.html",
         "shortcutName": "Skynet Desktop",
         "appUserModelId": "ai.skynet.desktop",
+        "installerCapabilities": json.loads(
+            json.dumps(gate.INSTALLER_CAPABILITY_CONTRACT)
+        ),
     }
     policy.update(policy_overrides)
     return {
@@ -106,7 +133,9 @@ def package(**policy_overrides):
             "forceCodeSigning": policy["distributionMode"] == "signed",
             "asar": True,
             "files": ["main.js", "preload.js", "lib/**/*", "renderer/**/*", "build/**/*"],
-            "extraResources": [],
+            "extraResources": json.loads(
+                json.dumps(gate.EXPECTED_INSTALLER_EXTRA_RESOURCES)
+            ),
             "win": {"executableName": "Skynet Desktop", "target": ["nsis"],
                     "signExecutable": policy["distributionMode"] != "unsigned"},
             "nsis": {
@@ -282,6 +311,15 @@ def evaluate(tmp_path: Path, release_package: dict | None = None, **kwargs):
             "intent_sha256": "E" * 64,
             "state": "COMMITTED",
         },
+        "capability_verifier": lambda _path, _policy: {
+            "ok": True,
+            "summary": {"ready": True},
+        },
+        "capability_cleanup_verifier": lambda _policy: {
+            "ok": True,
+            "residual_profile_roots": [],
+            "owned_process_ids": [],
+        },
     }
     defaults.update(kwargs)
     return gate.evaluate_release(installer, loose, release_package, **defaults)
@@ -348,7 +386,9 @@ def test_canonical_policy_path_cannot_be_replaced(tmp_path: Path):
     source = (ROOT / "tools" / "skynet_desktop_release_gate.py").read_text(encoding="utf-8")
     assert "--policy" not in source
     assert "--installer" not in source
-    assert "--application" not in source
+    # Internal subprocess arguments are allowed; the release gate itself must
+    # not expose caller-controlled artifact/application override flags.
+    assert 'add_argument("--application"' not in source
 
 
 def test_unsigned_release_rejects_signed_or_catalog_artifacts(tmp_path: Path):
@@ -1174,6 +1214,81 @@ def test_a_timed_out_installer_still_triggers_cleanup(monkeypatch, tmp_path):
         "an installer that times out may already have written shell state"
 
 
+def test_installer_never_uses_captured_pipes_that_run_after_finish_can_inherit(
+    monkeypatch, tmp_path
+):
+    captured: dict[str, object] = {}
+    probes = {"n": 0}
+
+    def fake_shell_state(_name):
+        probes["n"] += 1
+        return _shell_state()
+
+    def fake_run(argv, *args, **kwargs):
+        captured.update(kwargs)
+        root = Path(str(argv[2]).split("=", 1)[1])
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "Skynet Desktop.exe").write_bytes(b"MZ")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(gate, "_powershell_shell_state", fake_shell_state)
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        gate, "_installed_shell_checks",
+        lambda *args, **kwargs: {"ok": True, "bound_uninstall_entries": []},
+    )
+    monkeypatch.setattr(gate, "_strict_uninstall_verification", lambda *args: None)
+    installer = tmp_path / "installer.exe"
+    installer.write_bytes(b"MZ")
+    policy = {"shortcutName": "Skynet Desktop", "appUserModelId": "ai.skynet.desktop"}
+    with gate.installed_nsis_payload(installer, policy):
+        pass
+    assert "capture_output" not in captured
+    assert captured["stdout"] is subprocess.DEVNULL
+    assert captured["stderr"] is subprocess.DEVNULL
+    assert captured["stdin"] is subprocess.DEVNULL
+
+
+def test_strict_uninstall_accepts_only_an_empty_scoped_root_after_shell_cleanup(
+    monkeypatch, tmp_path
+):
+    root = tmp_path / "installed"
+    root.mkdir()
+    uninstaller = root / "Uninstall Skynet Desktop.exe"
+    uninstaller.write_bytes(b"MZ")
+    probes = {"n": 0}
+
+    def fake_state(_name):
+        probes["n"] += 1
+        if probes["n"] == 1:
+            return _shell_state(uninstall_entries=[_registry_row(root, uninstaller)])
+        return _shell_state()
+
+    def fake_run(_argv, *args, **kwargs):
+        assert kwargs["stdin"] is subprocess.DEVNULL
+        assert kwargs["stdout"] is subprocess.DEVNULL
+        assert kwargs["stderr"] is subprocess.DEVNULL
+        uninstaller.unlink()
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(gate, "_powershell_shell_state", fake_state)
+    monkeypatch.setattr(gate.subprocess, "run", fake_run)
+    ticks = iter(range(0, 100_000, 15))
+    monkeypatch.setattr(gate.time, "monotonic", lambda: float(next(ticks)))
+    monkeypatch.setattr(gate.time, "sleep", lambda *_: None)
+    state = {
+        "install_shell": {
+            "bound_uninstall_entries": [{
+                "parsed_quiet_uninstall_command": [str(uninstaller), "/currentuser", "/S"]
+            }]
+        }
+    }
+    gate._strict_uninstall_verification(state, root, "Skynet Desktop")
+    assert state["uninstall_verification"]["ok"] is True
+    assert state["uninstall_verification"]["empty_install_root_removed_by_audit"] is True
+    assert not root.exists()
+
+
 # ---------------------------------------------------------------------------
 # Whole-file lockfile pin. Pinning only the two direct dependency entries leaves
 # ~283 other package entries and every dependency edge unconstrained, so a
@@ -1836,3 +1951,85 @@ def test_strict_teardown_still_fails_when_residue_cannot_be_swept(monkeypatch, t
         {"parsed_quiet_uninstall_command": [str(root / "Uninstall Skynet Desktop.exe"), "/currentuser", "/S"]}]}}
     with pytest.raises(RuntimeError, match="left installed state behind"):
         gate._strict_uninstall_verification(state, root, "Skynet Desktop")
+
+
+# ---------------------------------------------------------------------------
+# Installer capabilities are extraResources, never ASAR members. Their exact
+# source bytes, packaged bytes, installed effects, and uninstall cleanup are
+# independently bound so a filename or config mapping cannot masquerade as a
+# working connector.
+# ---------------------------------------------------------------------------
+
+
+def test_canonical_package_requires_exact_capability_manifest_and_resources():
+    canonical = json.loads((ROOT / "desktop" / "package.json").read_text(encoding="utf-8"))
+    assert gate._package_contract_errors(canonical) == []
+    drifted = json.loads(json.dumps(canonical))
+    drifted["skynetRelease"]["installerCapabilities"]["pipeConnector"]["sha256"] = "0" * 64
+    assert "installer_capability_contract_mismatch" in gate._package_contract_errors(drifted)
+
+
+def test_wrapper_digest_binds_external_capability_source_bytes(tmp_path):
+    source_root = tmp_path / "desktop"
+    (source_root / "nsis").mkdir(parents=True)
+    (source_root / "nsis" / "installer.nsh").write_text("macro", encoding="utf-8")
+    tcp = tmp_path / "tools" / "chrome_bridge" / "cdp.py"
+    pipe = tmp_path / "tools" / "chrome_bridge" / "cdp_pipe.cjs"
+    tcp.parent.mkdir(parents=True)
+    pipe.parent.mkdir(parents=True, exist_ok=True)
+    tcp.write_bytes((ROOT / "tools" / "chrome_bridge" / "cdp.py").read_bytes())
+    pipe.write_bytes((ROOT / "tools" / "chrome_bridge" / "cdp_pipe.cjs").read_bytes())
+    release_package = package()
+    before, detail = build_stamp.compute_wrapper_config_digest(release_package, source_root)
+    assert detail["capabilitySources"] == {
+        "../tools/chrome_bridge/cdp.py": gate.INSTALLER_CAPABILITY_CONTRACT["connector"]["sha256"],
+        "../tools/chrome_bridge/cdp_pipe.cjs": gate.INSTALLER_CAPABILITY_CONTRACT["pipeConnector"]["sha256"],
+    }
+    pipe.write_bytes(pipe.read_bytes() + b"\n// drift")
+    with pytest.raises(RuntimeError, match="source hash mismatch"):
+        build_stamp.compute_wrapper_config_digest(release_package, source_root)
+    assert before
+
+
+def test_runtime_manifest_names_and_hashes_are_exact():
+    declared = gate._declared_installer_capability_files(
+        {"installerCapabilities": gate.INSTALLER_CAPABILITY_CONTRACT}
+    )
+    assert declared == {
+        "resources/capabilities/chrome_cdp.py": gate.INSTALLER_CAPABILITY_CONTRACT["connector"]["sha256"],
+        "resources/capabilities/chrome_cdp_pipe.cjs": gate.INSTALLER_CAPABILITY_CONTRACT["pipeConnector"]["sha256"],
+    }
+
+
+def test_installed_capability_verifier_requires_exact_ready_set(tmp_path, monkeypatch):
+    application = tmp_path / "Skynet Desktop.exe"
+    application.write_bytes(b"app")
+    expected = ["vision", "cdp_attach", "cdp_pipe", "cdp_connector", "cdp_pipe_connector"]
+    completed = SimpleNamespace(
+        returncode=0,
+        stdout=json.dumps({"summary": {"ready": True, "required": expected}}),
+        stderr="",
+    )
+    monkeypatch.setattr(gate.subprocess, "run", lambda *args, **kwargs: completed)
+    result = gate.verify_installed_capabilities(
+        application, {"installerCapabilities": gate.INSTALLER_CAPABILITY_CONTRACT}
+    )
+    assert result["ok"] is True
+    completed.stdout = json.dumps({"summary": {"ready": True, "required": expected[:-1]}})
+    result = gate.verify_installed_capabilities(
+        application, {"installerCapabilities": gate.INSTALLER_CAPABILITY_CONTRACT}
+    )
+    assert result["ok"] is False
+
+
+def test_release_gate_accumulates_capability_smoke_and_cleanup_failures(tmp_path):
+    smoke_failed = evaluate(
+        tmp_path / "smoke",
+        capability_verifier=lambda _path, _policy: {"ok": False},
+    )
+    assert "installer_capabilities_smoke_failed" in smoke_failed["errors"]
+    cleanup_failed = evaluate(
+        tmp_path / "cleanup",
+        capability_cleanup_verifier=lambda _policy: {"ok": False},
+    )
+    assert "installer_capability_cleanup_failed" in cleanup_failed["errors"]

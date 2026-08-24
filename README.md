@@ -1,111 +1,72 @@
 # Skynet Desktop
 
-**A native Windows desktop app for AI coding agents — one window for Claude, Codex and Gemini, with no terminal and no browser tab.**
+**A native Windows desktop app for AI coding agents — one window for Claude, Codex and Gemini, using the CLI subscriptions already signed in on your machine.**
 
 [![Download](https://img.shields.io/badge/Download-Windows%20x64-2ea44f?style=for-the-badge)](https://github.com/Zek21/skynet-desktop/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=for-the-badge)](LICENSE)
 [![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011-0078d6?style=for-the-badge&logo=windows)](https://github.com/Zek21/skynet-desktop/releases/latest)
 
-Skynet Desktop is an Electron application that puts your already-installed AI CLIs behind
-one chat window. It finds the `claude`, `codex` and `agy` (Gemini) command-line tools
-wherever they actually live on your machine, uses the subscriptions you are already signed
-into, and gives them a real desktop UI instead of a terminal prompt.
-
-> **It rides your existing logins.** No API keys to paste, no separate billing. If you can
-> run `claude` in a terminal, Skynet Desktop can drive it.
-
----
+Skynet Desktop puts the `claude`, `codex`, and `agy` command-line agents behind one native interface. It uses their existing account sessions; Skynet Desktop adds no API-key form, telemetry service, or hosted backend.
 
 ## Download
 
-**[⬇ Download Skynet-Desktop-Setup-0.1.1-x64.exe](https://github.com/Zek21/skynet-desktop/releases/latest)** — Windows 10/11, 64-bit, ~95 MB.
+**[Download Skynet-Desktop-Setup-0.1.3-x64.exe](https://github.com/Zek21/skynet-desktop/releases/latest)** — Windows 10/11, 64-bit, 99,753,337 bytes (about 95 MB).
 
-Installs per-user (no admin rights required) to
-`%LOCALAPPDATA%\Programs\Skynet Desktop`.
+The installer is per-user and requires no administrator rights. It installs to `%LOCALAPPDATA%\Programs\Skynet Desktop`.
 
-### ⚠️ Windows SmartScreen will warn you — here is the honest reason
+### Windows SmartScreen
 
-This release is **not code-signed**. A code-signing certificate costs $200–900/year and
-this is an independent project, so Windows shows *"Windows protected your PC"* on first
-run. That warning means "we have not seen this publisher before" — not "we detected
-malware."
+Version 0.1.3 is not Authenticode-signed. Windows may show “Windows protected your PC” because the publisher has no paid code-signing certificate. That is a real trust limitation, not a malware verdict.
 
-You have two ways to satisfy yourself before running it, and we recommend the second:
+Verify the downloaded bytes before running:
 
-1. **Click through:** *More info* → *Run anyway*.
-2. **Verify the bytes, then decide.** Every release publishes a SHA-256, and the entire
-   source that produced it is in this repository. See [Verifying your download](#verifying-your-download).
+```powershell
+Get-FileHash -Algorithm SHA256 .\Skynet-Desktop-Setup-0.1.3-x64.exe
+```
 
-If that trade-off is not acceptable to you, that is a completely reasonable position —
-build it yourself from source instead. Instructions are below and take about two minutes.
+Expected SHA-256:
 
----
+```text
+4fd815622d6fc24c37bb46a611af340b094508ab66a897d3c5a0d5abfcbcf15f
+```
 
-## What it does
+If the hash differs, do not run the file. If unsigned software is outside your risk tolerance, build from the published source instead.
 
-- **One window, several brains.** Claude, Codex (GPT) and Gemini lanes side by side.
-- **Uses the CLIs you already have.** Detects tools installed via npm (including custom
-  prefixes), nvm, volta, fnm, pnpm, bun, Scoop, winget, Chocolatey, Homebrew, or a vendor
-  installer — not just whatever happens to be on `PATH`.
-- **Installs what is missing.** Can fetch a missing CLI from the vendor's own
-  hash-verified artifact.
-- **Sessions that persist.** Conversations are kept between launches.
-- **Frameless native shell.** Real window controls, per-user install, proper Start Menu and
-  desktop shortcuts, clean uninstall.
-- **Build identity in the titlebar.** Every build shows the content digest that produced it,
-  so a bug report always maps back to precise bytes.
+## What 0.1.3 does
+
+- **Portable first run.** The app discovers actual local CLI/provider availability instead of depending on a developer machine manifest.
+- **Clear provider states.** The home screen explains what the product is, which providers it can use, and which lanes are ready, unavailable, or need sign-in.
+- **No QA-session clutter.** First-run views omit empty and test-only leftovers.
+- **Version without build noise.** The normal titlebar shows `0.1.3`; the content-derived build identity remains available in hover/About diagnostics.
+- **Persistent conversations.** Sessions survive app restarts and stream real terminal output into the UI.
+- **Audit mode.** Inspect orchestration activity and real lane state without fabricated ambient activity.
+- **CLI provisioning.** Detects common npm and vendor-install locations and offers bounded installation when a supported CLI is missing.
+- **Packaged Chrome capabilities.** The installer ships hash-pinned TCP and inherited-pipe connectors and proves both on the installed payload.
+- **Clean uninstall.** The release gate requires the application, shortcuts, registry entry, Start Apps entry, isolated Chrome profiles, and owned Chrome processes to be removed.
+
+## Security shape
+
+Skynet Desktop supports two browser-control shapes because they solve different problems:
+
+- **Attach lane:** an isolated Chrome profile uses port `0`, then reads the ephemeral endpoint and browser token from `DevToolsActivePort`.
+- **Owned pipe lane:** a launcher-owned browser exchanges `Browser.getVersion` through inherited pipe handles, with no TCP listener.
+
+The attach profile never points at Chrome’s default signed-in user-data directory. A process already running as the same Windows user can still poll a live attach endpoint; the app discloses that residual risk and removes the disposable profile during uninstall.
 
 ## Supporting the project
 
-Skynet Desktop is independent and unfunded. The app shows a sponsorship card **once per
-day** — dismissible, never blocking — linking to
-[paypal.me/exzilcalanza](https://paypal.me/exzilcalanza).
+Skynet Desktop is independent and unfunded. The app can show a dismissible sponsorship card once per day linking to [paypal.me/exzilcalanza](https://paypal.me/exzilcalanza).
 
-To be explicit: that is **sponsorship, not equity or investment**. Nothing is gated behind
-it and no feature is withheld from people who do not pay.
-
-The QR image in that card is a hash-pinned release payload member and its decoded URL is
-asserted by the test suite, so the payment target cannot be changed without failing the
-release gate.
-
-## Screenshots
-
-> The titlebar shows the exact build identity — `0.1.1+dirty.<digest>` — so a bug report
-> can always be mapped back to the precise bytes that produced it.
-
----
+That is sponsorship, not equity or investment. No feature is gated behind payment. The QR asset is a hash-pinned release member and the test suite asserts its decoded destination.
 
 ## Requirements
 
 | | |
 |---|---|
 | **OS** | Windows 10 or 11, 64-bit |
-| **Disk** | ~230 MB installed |
-| **Admin rights** | Not required (per-user install) |
-| **AI CLIs** | At least one of `claude`, `codex`, or `agy` — the app can install these for you |
-
----
-
-## Verifying your download
-
-Because the installer is unsigned, verification is done with hashes rather than a
-certificate. Compare the SHA-256 of your download against the value published on the
-[release page](https://github.com/Zek21/skynet-desktop/releases/latest):
-
-```powershell
-Get-FileHash -Algorithm SHA256 .\Skynet-Desktop-Setup-0.1.1-x64.exe
-```
-
-**v0.1.1 SHA-256**
-```
-b1f5c8c30de1706cda56feb93bc6ffceed147cdc0cc895df96f886a7326ef56d
-```
-
-Every build also records a machine-readable attestation
-(`desktop/release-build-attestation.json`) binding the source content digest to the
-installer and `app.asar` hashes it produced.
-
----
+| **Disk** | About 230 MB installed |
+| **Admin rights** | Not required |
+| **AI access** | At least one supported CLI/account session; unavailable providers are reported truthfully |
 
 ## Build from source
 
@@ -113,75 +74,73 @@ installer and `app.asar` hashes it produced.
 git clone https://github.com/Zek21/skynet-desktop.git
 cd skynet-desktop/desktop
 npm ci
-npm run build:installer      # -> dist/Skynet-Desktop-Setup-<version>-x64.exe
+npm run build:installer
 ```
 
-`npm run build:installer` routes through `tools/skynet_desktop_build.py`, which stamps the
-build with a content-derived identity before packaging. Requires Python 3.11+ and Node 20+.
+The build uses the pinned local Electron 43.2.0 and electron-builder 26.15.3 packages. Python 3.11+ and Node 20+ are required. The canonical driver embeds a content-derived source identity before packaging.
 
----
+The repository includes the exact Chrome connector sources referenced by `desktop/package.json`; a clone does not depend on files from the private development repository.
 
-## How releases are verified
+## Verification
 
-Most projects ask you to trust a signature. This one publishes the checks instead. Every
-release runs a fail-closed gate (`tools/skynet_desktop_release_gate.py`) that must prove:
+The maintainer release gate is fail-closed and proved this exact 0.1.3 artifact through:
 
-- **Payload identity** — the `app.asar` contains *exactly* the reviewed source files, by
-  hash, with no extra or missing members.
-- **Wrapper binding** — the installer embeds exactly that `app.asar` and that application
-  binary, and its extracted tree matches the built tree file-for-file.
-- **Electron identity** — the shipped runtime matches the pinned upstream Electron build.
-- **It actually installs** — a real silent install into a scratch directory, verified
-  shortcuts and registry entries, a genuine UI launch, then an uninstall that must leave
-  *zero* residue. A gate that cannot verify blocks; it never passes by default.
+- exact `app.asar` member names and source hashes;
+- package-lock identity and whole-file hash;
+- Electron executable and runtime-tree identity;
+- installer-to-unpacked payload binding;
+- real silent install and Windows shell integration;
+- live installed-app launch over an isolated DevTools port;
+- real Pillow decode, port-0 attach, inherited-pipe, and connector-hash capability checks;
+- silent uninstall with zero application, shell, isolated-profile, or owned-process residue.
 
-Approval is bound to a **source digest** and a **wrapper-config digest** — roughly 300 KB
-of reviewable text — rather than a 99 MB opaque binary, so a human reviewer can actually
-read what they are approving.
+Release approval binds the reviewable payload and wrapper configuration:
 
-Run it yourself:
+```text
+sourceDigest        0c5d6e828e7ad68a7e38f0107339658ca05c538eba7eeadd8a5f618cf0c33b5b
+wrapperConfigDigest eb523503911139e59a7cb3736728b1b1bc27f2d6d67f48ec592d57a415140205
+appAsarSha256       a57dd3ad4f080eb647da1b8f3c505c407a1ca6d9bd39ccb2513ce2bfcd2de567
+```
+
+Run the deterministic source suites with:
 
 ```bash
-python tools/skynet_desktop_release_gate.py
+python -m pytest -q
+node --test tests/test_*.js
 ```
 
----
+`tools/skynet_desktop_release_gate.py` is the maintainer publication gate. Its source-bound allowlist check additionally expects a committed review receipt from the maintainer workflow; a normal public clone does not fabricate that authorization record.
 
 ## Uninstalling
 
-Settings → Apps → *Skynet Desktop* → Uninstall, or run
-`Uninstall Skynet Desktop.exe` from the install folder. The uninstaller is verified in CI
-to remove the install root, both shortcuts, the registry entry and the Start Menu catalog
-entry.
-
----
+Use Windows Settings → Apps → Skynet Desktop → Uninstall, or run `Uninstall Skynet Desktop.exe` from the install folder.
 
 ## FAQ
 
-**Is this affiliated with Anthropic, OpenAI or Google?**
-No. It is an independent client that drives their official command-line tools.
+**Is this affiliated with Anthropic, OpenAI, or Google?**
 
-**Does it send my code anywhere?**
-The app talks to the CLIs installed on your machine; those tools talk to their own vendors
-under your own account. Skynet Desktop adds no telemetry and no backend of its own.
+No. It is an independent client for their command-line tools.
 
-**Why is it 95 MB?**
-It bundles the Electron/Chromium runtime, the same way Slack, Discord, VS Code and
-Claude's own desktop app do.
+**Does Skynet Desktop upload my files to its own server?**
 
-**Why unsigned?**
-Cost. See the SmartScreen section above — verify by hash, or build from source.
+No. It has no hosted backend or telemetry service. The provider CLIs communicate with their vendors under their own terms.
 
-**macOS / Linux?**
-Not yet. The shell is cross-platform Electron; the installer, shell integration and
-release gate are Windows-specific today.
+**Why is the installer about 95 MB?**
 
----
+It bundles Electron/Chromium, as do VS Code, Slack, and Discord.
+
+**Why is it unsigned?**
+
+The project does not currently fund a commercial code-signing certificate. Verify the published SHA-256 or build from source.
+
+**macOS or Linux?**
+
+Not yet. The release gate and installer integration are currently Windows-specific.
 
 ## Related
 
-- [Skynet AI](https://github.com/Zek21/Skynet-AI) — the research repository behind this app.
-- [firefox-cdp](https://github.com/Zek21/firefox-cdp) — drive Firefox over WebDriver BiDi with a CDP-style API.
+- [Skynet AI](https://github.com/Zek21/Skynet-AI)
+- [firefox-cdp](https://github.com/Zek21/firefox-cdp)
 
 ## License
 

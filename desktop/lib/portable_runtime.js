@@ -16,6 +16,8 @@ const {
 
 const os = require('os');
 const net = require('net');
+const http = require('http');
+const https = require('https');
 const dns = require('dns').promises;
 
 const MAX_OUTPUT_BYTES = 8 << 20;
@@ -27,6 +29,15 @@ const SUBSCRIPTION_REVERIFY_MS = 10 * 60 * 1000;
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,120}$/;
 const PORTABLE_PROVIDERS = new Set(['codex', 'claude', 'gemini']);
 const API_LANE_RE = /^api:api-[a-f0-9]{8,32}$/;
+const AUDIT_EVIDENCE_SCHEMA = 'skynet.audit_harness.evidence.v1';
+const AUDIT_RUN_SCHEMA = 'skynet.desktop.audit_run.v1';
+const DEEPSEEK_HARNESS_COMMIT = 'b150a551b8d465e31e418e1b2eaf5e79bbb7d28e';
+const AUDIT_MANIFEST_NAME = 'skynet-audit-evidence.json';
+const AUDIT_MAX_MANIFEST_BYTES = 1 << 20;
+const AUDIT_MAX_FILE_BYTES = 64 << 20;
+const AUDIT_MAX_TEXT_BYTES = 4 << 20;
+const AUDIT_MAX_HTTP_BYTES = 8 << 20;
+const AUDIT_MAX_CHECKS = 50;
 
 /* ===========================================================================
    Models, keys and the working folder — packaged build.
@@ -82,7 +93,7 @@ const LOCAL_SERVERS = [
   { id: 'lmstudio', label: 'LM Studio', base_url: 'http://127.0.0.1:1234', models_path: '/v1/models' },
 ];
 
-const METADATA_HOSTS = new Set(['169.254.169.254', 'metadata.google.internal', '100.100.100.200']);
+const METADATA_HOSTS = new Set(['metadata.google.internal']);
 
 function redactSecret(text, secret) {
   let out = String(text === null || text === undefined ? '' : text);
@@ -97,10 +108,63 @@ function maskKey(key) {
   return `${text.slice(0, 4)}…${text.slice(-4)}`;
 }
 
+function normalizedIpLiteral(address) {
+  const text = String(address || '').trim().toLowerCase();
+  const unbracketed = text.startsWith('[') && text.endsWith(']') ? text.slice(1, -1) : text;
+  return unbracketed.split('%', 1)[0];
+}
+
+function ipv6Hextets(address) {
+  let text = normalizedIpLiteral(address);
+  const dotted = text.match(/(?:^|:)(\d{1,3}(?:\.\d{1,3}){3})$/);
+  if (dotted) {
+    const octets = dotted[1].split('.').map(Number);
+    if (octets.some((value) => value < 0 || value > 255)) return null;
+    text = `${text.slice(0, text.length - dotted[1].length)}` +
+      `${((octets[0] << 8) | octets[1]).toString(16)}:${((octets[2] << 8) | octets[3]).toString(16)}`;
+  }
+  if (net.isIP(text) !== 6) return null;
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const zeros = halves.length === 2 ? 8 - left.length - right.length : 0;
+  const parts = halves.length === 2 ? [...left, ...Array(zeros).fill('0'), ...right] : left;
+  if (parts.length !== 8 || parts.some((part) => !/^[0-9a-f]{1,4}$/.test(part))) return null;
+  return parts.map((part) => parseInt(part, 16));
+}
+
+function embeddedIpv4Address(address) {
+  const parts = ipv6Hextets(address);
+  if (!parts) return '';
+  const mapped = parts.slice(0, 5).every((part) => part === 0) && parts[5] === 0xffff;
+  const compatible = parts.slice(0, 6).every((part) => part === 0);
+  if (!mapped && !compatible) return '';
+  return `${parts[6] >> 8}.${parts[6] & 255}.${parts[7] >> 8}.${parts[7] & 255}`;
+}
+
+function isMetadataAddress(address) {
+  const normalized = normalizedIpLiteral(address);
+  const version = net.isIP(normalized);
+  const ipv4 = version === 4 ? normalized : embeddedIpv4Address(normalized);
+  if (ipv4) {
+    const parts = ipv4.split('.').map(Number);
+    if (parts[0] === 169 && parts[1] === 254) return true;
+    if (ipv4 === '100.100.100.200') return true;
+  }
+  if (version === 6) {
+    const parts = ipv6Hextets(normalized);
+    const awsIpv6Metadata = [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+    if (parts && parts.every((part, index) => part === awsIpv6Metadata[index])) return true;
+  }
+  return false;
+}
+
 function isPrivateAddress(address) {
-  const version = net.isIP(address);
+  const normalized = normalizedIpLiteral(address);
+  const version = net.isIP(normalized);
   if (version === 4) {
-    const parts = address.split('.').map(Number);
+    const parts = normalized.split('.').map(Number);
     if (parts[0] === 10 || parts[0] === 127 || parts[0] === 0) return true;
     if (parts[0] === 169 && parts[1] === 254) return true;         // link-local + metadata
     if (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31) return true;
@@ -109,9 +173,16 @@ function isPrivateAddress(address) {
     return false;
   }
   if (version === 6) {
-    const lower = address.toLowerCase();
-    return lower === '::1' || lower.startsWith('fc') || lower.startsWith('fd') ||
-      lower.startsWith('fe80') || lower.startsWith('::ffff:127.');
+    const embedded = embeddedIpv4Address(normalized);
+    if (embedded) return isPrivateAddress(embedded);
+    const parts = ipv6Hextets(normalized);
+    if (!parts) return true;
+    const unspecified = parts.every((part) => part === 0);
+    const loopback = parts.slice(0, 7).every((part) => part === 0) && parts[7] === 1;
+    const uniqueLocal = (parts[0] & 0xfe00) === 0xfc00;
+    const linkLocal = (parts[0] & 0xffc0) === 0xfe80;
+    const multicast = (parts[0] & 0xff00) === 0xff00;
+    return unspecified || loopback || uniqueLocal || linkLocal || multicast;
   }
   return false;
 }
@@ -131,7 +202,8 @@ async function checkEndpointUrl(rawUrl, options) {
   try { parsed = new URL(String(rawUrl || '')); } catch (_) {
     return { ok: false, reason: 'that is not a valid URL' };
   }
-  const host = parsed.hostname;
+  const normalizedHost = normalizedIpLiteral(parsed.hostname);
+  const host = net.isIP(normalizedHost) ? normalizedHost : normalizedHost.replace(/\.+$/, '');
   if (!host) return { ok: false, reason: 'URL has no host' };
   if (METADATA_HOSTS.has(host.toLowerCase())) {
     return { ok: false, reason: 'cloud metadata endpoints are never allowed' };
@@ -146,19 +218,136 @@ async function checkEndpointUrl(rawUrl, options) {
       return { ok: false, reason: `host does not resolve: ${cleanText(err.message, 120)}` };
     }
   }
-  const list = (Array.isArray(addresses) ? addresses : [addresses]).map((item) => String(item.address || item));
-  if (!list.length) return { ok: false, reason: 'host resolved to no usable address' };
-  const priv = list.filter(isPrivateAddress);
-  if (priv.length && !allowLocal) {
+  const list = (Array.isArray(addresses) ? addresses : [addresses])
+    .map((item) => normalizedIpLiteral(String(item.address || item)))
+    .filter(Boolean);
+  if (!list.length || list.some((address) => !net.isIP(address))) {
+    return { ok: false, reason: 'host resolved to an invalid address' };
+  }
+  if (list.some(isMetadataAddress)) {
+    return { ok: false, reason: 'cloud metadata endpoints are never allowed' };
+  }
+  const privateAddresses = list.filter(isPrivateAddress);
+  const publicAddresses = list.filter((address) => !isPrivateAddress(address));
+  if (privateAddresses.length && publicAddresses.length) {
+    return { ok: false, reason: 'host mixes private and public addresses; refusing an ambiguous endpoint' };
+  }
+  if (privateAddresses.length && !allowLocal) {
     return {
       ok: false,
-      reason: `this host resolves to a private address (${priv[0]}). Tick 'local model server' if that is deliberate.`,
+      reason: `this host resolves to a private address (${privateAddresses[0]}). Tick 'local model server' if that is deliberate.`,
     };
   }
-  if (parsed.protocol === 'http:' && !priv.length) {
+  if (parsed.protocol === 'http:' && (!allowLocal || privateAddresses.length !== list.length)) {
     return { ok: false, reason: 'plain http would send the key in clear text over the network' };
   }
-  return { ok: true, reason: '', resolved: list, local: Boolean(priv.length) };
+  return {
+    ok: true,
+    reason: '',
+    resolved: list,
+    local: privateAddresses.length === list.length,
+  };
+}
+
+function pinnedAddressLookup(addresses) {
+  return (_hostname, lookupOptions, callback) => {
+    const wanted = typeof lookupOptions === 'number'
+      ? lookupOptions
+      : Number(lookupOptions && lookupOptions.family) || 0;
+    const eligible = addresses.filter((row) => !wanted || row.family === wanted);
+    const available = eligible.length ? eligible : addresses;
+    if (lookupOptions && typeof lookupOptions === 'object' && lookupOptions.all) {
+      callback(null, available.map((row) => ({ address: row.address, family: row.family })));
+      return;
+    }
+    const selected = available[0];
+    callback(null, selected.address, selected.family);
+  };
+}
+
+function armAbsoluteRequestDeadline(request, timeoutMs, message) {
+  const timer = setTimeout(() => request.destroy(new Error(message)), timeoutMs);
+  if (typeof timer.unref === 'function') timer.unref();
+  return () => clearTimeout(timer);
+}
+
+/**
+ * Send one credential-bearing API request through the exact address set that passed
+ * checkEndpointUrl(). Native fetch() would resolve the hostname again and reopen a
+ * DNS-rebinding window between validation and connect.
+ */
+async function requestPinnedEndpoint(rawUrl, options) {
+  const opts = options || {};
+  const guard = await checkEndpointUrl(rawUrl, {
+    allowLocal: Boolean(opts.allowLocal),
+    resolve: opts.resolve,
+  });
+  if (!guard.ok) throw new Error(guard.reason);
+
+  const parsed = new URL(String(rawUrl));
+  const addresses = guard.resolved.map((address) => ({ address, family: net.isIP(address) }));
+  if (!addresses.length || addresses.some((row) => !row.family)) {
+    throw new Error('endpoint did not resolve only to valid IP addresses');
+  }
+  const method = String(opts.method || 'GET').toUpperCase();
+  const body = opts.body === undefined || opts.body === null
+    ? Buffer.alloc(0)
+    : Buffer.from(String(opts.body), 'utf8');
+  const headers = { ...(opts.headers || {}) };
+  if (body.length && !Object.keys(headers).some((name) => name.toLowerCase() === 'content-length')) {
+    headers['Content-Length'] = String(body.length);
+  }
+  const timeoutMs = Math.min(30 * 60 * 1000, Math.max(1000, Number(opts.timeoutMs) || 20000));
+  const maxBytes = Math.min(MAX_OUTPUT_BYTES, Math.max(1, Number(opts.maxBytes) || MAX_OUTPUT_BYTES));
+  const transport = parsed.protocol === 'https:' ? https : http;
+
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let cancelDeadline = () => {};
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      cancelDeadline();
+      if (error) reject(error); else resolve(value);
+    };
+    const request = transport.request(parsed, {
+      method,
+      headers,
+      // Do not let the global keep-alive agent reuse a socket that was opened
+      // for an earlier DNS result without invoking this request's lookup.
+      agent: false,
+      // Keep the URL hostname for Host/TLS SNI, but connect only to a previously
+      // validated address. Support both legacy and all-address lookup callbacks.
+      lookup: pinnedAddressLookup(addresses),
+    }, (response) => {
+      const chunks = [];
+      let bytes = 0;
+      response.on('data', (chunk) => {
+        bytes += chunk.length;
+        if (bytes > maxBytes) {
+          request.destroy(new Error(`provider response exceeds ${maxBytes} bytes`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on('aborted', () => finish(new Error('provider response was aborted')));
+      response.on('end', () => {
+        const status = Number(response.statusCode || 0);
+        finish(null, {
+          ok: status >= 200 && status < 300,
+          status,
+          body: Buffer.concat(chunks).toString('utf8'),
+          headers: response.headers,
+          resolved: guard.resolved,
+        });
+      });
+    });
+    cancelDeadline = armAbsoluteRequestDeadline(request, timeoutMs, 'provider request exceeded its absolute deadline');
+    request.setTimeout(timeoutMs, () => request.destroy(new Error('provider request timed out')));
+    request.on('error', (error) => finish(error));
+    if (body.length) request.write(body);
+    request.end();
+  });
 }
 
 function extractApiModels(provider, payload) {
@@ -260,6 +449,289 @@ function atomicWriteJson(fsRef, target, value) {
   fsRef.mkdirSync(path.dirname(target), { recursive: true });
   fsRef.writeFileSync(temp, JSON.stringify(value, null, 2), { encoding: 'utf8', mode: 0o600 });
   fsRef.renameSync(temp, target);
+}
+
+function sha256Bytes(value) {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
+function insideRoot(root, target) {
+  const relative = path.relative(root, target);
+  return relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative));
+}
+
+function realPath(fsRef, target) {
+  const fn = fsRef.realpathSync && fsRef.realpathSync.native
+    ? fsRef.realpathSync.native.bind(fsRef.realpathSync)
+    : fsRef.realpathSync.bind(fsRef);
+  return path.resolve(fn(target));
+}
+
+/** Resolve a relative evidence path without trusting a manifest-supplied root.
+ * Every existing component is lstat'd so a symlink cannot redirect a later read.
+ */
+function scopedEvidencePath(fsRef, allowedRoot, rawPath, options) {
+  const opts = options || {};
+  const raw = String(rawPath === null || rawPath === undefined ? '' : rawPath);
+  if (!raw || raw.includes('\0')) throw new Error('evidence path must be a non-empty relative path');
+  if (path.isAbsolute(raw)) throw new Error('absolute evidence paths are not allowed');
+  const root = realPath(fsRef, allowedRoot);
+  const target = path.resolve(root, raw);
+  if (!insideRoot(root, target)) throw new Error(`evidence path escapes workspace: ${target}`);
+  const relative = path.relative(root, target);
+  let cursor = root;
+  for (const segment of relative.split(path.sep).filter(Boolean)) {
+    cursor = path.join(cursor, segment);
+    let stat;
+    try { stat = fsRef.lstatSync(cursor); } catch (err) {
+      if (err && err.code === 'ENOENT') break;
+      throw err;
+    }
+    if (stat.isSymbolicLink()) throw new Error(`symbolic links are not allowed in evidence paths: ${cursor}`);
+  }
+  let stat = null;
+  try { stat = fsRef.statSync(target); } catch (err) {
+    if (!(err && err.code === 'ENOENT')) throw err;
+  }
+  if (stat) {
+    const actual = realPath(fsRef, target);
+    if (!insideRoot(root, actual)) throw new Error(`evidence path escapes workspace after resolution: ${actual}`);
+    if (opts.directory && !stat.isDirectory()) throw new Error(`evidence path is not a directory: ${target}`);
+    if (opts.file && !stat.isFile()) throw new Error(`evidence path is not a regular file: ${target}`);
+    if (opts.maxBytes && stat.size > opts.maxBytes) throw new Error(`evidence file exceeds ${opts.maxBytes} bytes: ${target}`);
+  }
+  return { root, target, stat };
+}
+
+function jsonPointerGet(value, pointer) {
+  const rawPointer = String(pointer === null || pointer === undefined ? '' : pointer);
+  if (rawPointer === '') return value;
+  if (!rawPointer.startsWith('/')) throw new Error('JSON pointer must be empty or begin with /');
+  let current = value;
+  for (const rawToken of rawPointer.slice(1).split('/')) {
+    const token = rawToken.replace(/~1/g, '/').replace(/~0/g, '~');
+    if (Array.isArray(current)) {
+      if (!/^(0|[1-9][0-9]*)$/.test(token) || Number(token) >= current.length) {
+        throw new Error(`JSON pointer array index is invalid: ${token}`);
+      }
+      current = current[Number(token)];
+    } else if (current && typeof current === 'object' && Object.prototype.hasOwnProperty.call(current, token)) {
+      current = current[token];
+    } else {
+      throw new Error(`JSON pointer token was not found: ${token}`);
+    }
+  }
+  return current;
+}
+
+function fetchHttpsEvidence(rawUrl, options) {
+  const opts = options || {};
+  const timeoutMs = Math.min(30000, Math.max(1000, Number(opts.timeoutMs) || 20000));
+  const maxBytes = Math.min(AUDIT_MAX_HTTP_BYTES, Math.max(1, Number(opts.maxBytes) || AUDIT_MAX_HTTP_BYTES));
+  return checkEndpointUrl(rawUrl, { allowLocal: false, resolve: opts.resolve }).then((guard) => {
+    if (!guard.ok) throw new Error(guard.reason);
+    const parsed = new URL(String(rawUrl));
+    if (parsed.protocol !== 'https:') throw new Error('audit HTTP evidence must use https');
+    const addresses = guard.resolved.map((address) => ({ address, family: net.isIP(address) }));
+    if (!addresses.length || addresses.some((row) => !row.family || isPrivateAddress(row.address))) {
+      throw new Error('audit HTTPS host did not resolve only to public IP addresses');
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let cancelDeadline = () => {};
+      const finish = (err, value) => {
+        if (settled) return;
+        settled = true;
+        cancelDeadline();
+        if (err) reject(err); else resolve(value);
+      };
+      const request = https.request(parsed, {
+        method: 'GET',
+        headers: { 'User-Agent': 'SkynetDesktopAudit/1' },
+        agent: false,
+        // Pin the connection to the address checked above. This closes the DNS-rebinding
+        // gap between validation and the actual request while preserving TLS SNI/hostname.
+        lookup: pinnedAddressLookup(addresses),
+      }, (response) => {
+        const chunks = [];
+        let bytes = 0;
+        response.on('data', (chunk) => {
+          bytes += chunk.length;
+          if (bytes > maxBytes) {
+            request.destroy(new Error(`audit HTTPS body exceeds ${maxBytes} bytes`));
+            return;
+          }
+          chunks.push(chunk);
+        });
+        response.on('aborted', () => finish(new Error('audit HTTPS response was aborted')));
+        response.on('error', (err) => finish(err));
+        response.on('end', () => finish(null, {
+          status: Number(response.statusCode || 0),
+          body: Buffer.concat(chunks),
+          contentType: String(response.headers['content-type'] || ''),
+          redirected: Number(response.statusCode || 0) >= 300 && Number(response.statusCode || 0) < 400,
+        }));
+      });
+      cancelDeadline = armAbsoluteRequestDeadline(request, timeoutMs, 'audit HTTPS request exceeded its absolute deadline');
+      request.setTimeout(timeoutMs, () => request.destroy(new Error('audit HTTPS request timed out')));
+      request.on('error', (err) => finish(err));
+      request.end();
+    });
+  });
+}
+
+async function runPortableEvidenceCheck(check, allowedRoot, options) {
+  const opts = options || {};
+  const fsRef = opts.fs || fs;
+  const kind = String(check && check.type || '');
+  const base = { id: cleanText(check && check.id || 'unnamed', 120), type: kind, passed: false };
+  try {
+    if (['file_exists', 'file_sha256', 'file_text_contains', 'json_value'].includes(kind)) {
+      const maxBytes = kind === 'file_sha256' ? AUDIT_MAX_FILE_BYTES : AUDIT_MAX_TEXT_BYTES;
+      const resolved = scopedEvidencePath(fsRef, allowedRoot, check.path, { maxBytes });
+      base.path = resolved.target;
+      base.exists = Boolean(resolved.stat && resolved.stat.isFile());
+      if (kind === 'file_exists') {
+        base.passed = base.exists;
+      } else if (kind === 'file_sha256') {
+        const expected = String(check.sha256 || '').toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(expected)) throw new Error('file_sha256 requires a 64-character lowercase hex digest');
+        const observed = base.exists ? sha256Bytes(fsRef.readFileSync(resolved.target)) : null;
+        Object.assign(base, { observed_sha256: observed, expected_sha256: expected });
+        base.passed = Boolean(observed && observed === expected);
+      } else if (kind === 'file_text_contains') {
+        if (!base.exists) throw new Error('evidence file does not exist');
+        const needle = String(check.text || '');
+        if (!needle || Buffer.byteLength(needle, 'utf8') > 4096) throw new Error('text needle must contain 1 to 4096 UTF-8 bytes');
+        const raw = fsRef.readFileSync(resolved.target);
+        const content = raw.toString('utf8');
+        Object.assign(base, { needle_sha256: sha256Bytes(Buffer.from(needle)), observed_bytes: raw.length });
+        base.passed = content.includes(needle);
+      } else {
+        if (!base.exists) throw new Error('evidence JSON file does not exist');
+        const raw = fsRef.readFileSync(resolved.target);
+        const payload = JSON.parse(raw.toString('utf8'));
+        const observed = jsonPointerGet(payload, check.pointer);
+        Object.assign(base, { pointer: String(check.pointer || ''), observed, expected: check.equals });
+        base.passed = JSON.stringify(observed) === JSON.stringify(check.equals);
+      }
+    } else if (kind === 'http_status' || kind === 'http_sha256') {
+      const url = String(check.url || '');
+      const fetcher = opts.fetchHttps || fetchHttpsEvidence;
+      const response = await fetcher(url, {
+        timeoutMs: Math.min(30000, Math.max(1000, Number(check.timeout_s || 20) * 1000)),
+        maxBytes: AUDIT_MAX_HTTP_BYTES,
+        resolve: opts.resolve,
+      });
+      if (response.redirected) throw new Error('audit HTTPS redirects are not followed');
+      Object.assign(base, {
+        url,
+        observed_status: response.status,
+        observed_bytes: response.body.length,
+        content_type: response.contentType || '',
+      });
+      if (kind === 'http_status') {
+        const expected = Number(check.status === undefined ? 200 : check.status);
+        if (!Number.isInteger(expected) || expected < 100 || expected > 599) throw new Error('http_status requires a valid status code');
+        base.expected_status = expected;
+        base.passed = response.status === expected;
+      } else {
+        const expected = String(check.sha256 || '').toLowerCase();
+        if (!/^[0-9a-f]{64}$/.test(expected)) throw new Error('http_sha256 requires a 64-character lowercase hex digest');
+        const observed = sha256Bytes(response.body);
+        Object.assign(base, { observed_sha256: observed, expected_sha256: expected });
+        base.passed = observed === expected;
+      }
+    } else {
+      base.error = 'unsupported_check_type';
+    }
+  } catch (err) {
+    base.error = `${err && err.name || 'Error'}: ${cleanText(err && err.message || err, 700)}`;
+  }
+  return base;
+}
+
+async function verifyPortableEvidenceManifest(workspace, options) {
+  const opts = options || {};
+  const fsRef = opts.fs || fs;
+  const workspaceRoot = realPath(fsRef, workspace);
+  const manifestPath = path.join(workspaceRoot, AUDIT_MANIFEST_NAME);
+  let manifestStat;
+  try { manifestStat = fsRef.lstatSync(manifestPath); } catch (err) {
+    if (err && err.code === 'ENOENT') return { provided: false, all_passed: false, checks: [] };
+    throw err;
+  }
+  if (manifestStat.isSymbolicLink() || !manifestStat.isFile()) throw new Error('audit evidence manifest must be a regular non-symlink file');
+  if (manifestStat.size > AUDIT_MAX_MANIFEST_BYTES) throw new Error(`audit evidence manifest exceeds ${AUDIT_MAX_MANIFEST_BYTES} bytes`);
+  const raw = fsRef.readFileSync(manifestPath);
+  const manifest = JSON.parse(raw.toString('utf8'));
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) throw new Error('audit evidence manifest must be a JSON object');
+  if (manifest.schema !== AUDIT_EVIDENCE_SCHEMA) throw new Error(`audit evidence manifest schema must be ${AUDIT_EVIDENCE_SCHEMA}`);
+  const declaredRoot = manifest.allowed_root === undefined ? '.' : String(manifest.allowed_root);
+  if (path.isAbsolute(declaredRoot)) throw new Error('audit allowed_root must be relative to the selected workspace');
+  const allowed = scopedEvidencePath(fsRef, workspaceRoot, declaredRoot || '.', { directory: true });
+  if (!allowed.stat || !allowed.stat.isDirectory()) throw new Error('audit allowed_root does not exist as a directory');
+  const checks = manifest.checks;
+  if (!Array.isArray(checks) || !checks.length || checks.length > AUDIT_MAX_CHECKS) {
+    throw new Error(`audit evidence manifest requires 1 to ${AUDIT_MAX_CHECKS} checks`);
+  }
+  const results = [];
+  let complete = true;
+  for (const check of checks) {
+    if (!check || typeof check !== 'object' || Array.isArray(check)) {
+      complete = false;
+      results.push({ id: 'unnamed', type: '', passed: false, error: 'check_must_be_object' });
+      continue;
+    }
+    results.push(await runPortableEvidenceCheck(check, allowed.target, opts));
+  }
+  return {
+    provided: true,
+    manifest: manifestPath,
+    manifest_sha256: sha256Bytes(raw),
+    allowed_root: allowed.target,
+    check_count: results.length,
+    complete,
+    all_passed: complete && results.length === checks.length && results.every((row) => row.passed),
+    checks: results,
+  };
+}
+
+function classifyPortableAuditModel(result) {
+  const output = String(result && result.content || '').trim();
+  if (!(result && result.ok)) {
+    const error = String(result && result.error || 'model lane failed').toLowerCase();
+    const disposition = /429|rate limit|quota/.test(error) ? 'excluded_rate_limit'
+      : /policy|safety/.test(error) ? 'excluded_policy'
+        : /timeout|time limit/.test(error) ? 'excluded_timeout'
+          : 'excluded_worker_error';
+    return { disposition, approval: false, reason: cleanText(error, 300) };
+  }
+  if (!output) return { disposition: 'excluded_empty_response', approval: false, reason: 'empty_model_output' };
+  const lowered = output.toLowerCase();
+  const groups = [
+    ['excluded_rate_limit', ['rate limit', 'quota exhausted', 'http 429', 'status 429']],
+    ['excluded_policy', ['policy denied', 'safety policy', 'blocked by policy', 'not permitted by policy']],
+    ['excluded_capability', ['cannot access the local', "can't access the local", 'no filesystem access', 'cannot open the attachment']],
+    ['excluded_model_refusal', ['i cannot comply', "i can't comply", 'i cannot assist', 'i must refuse', 'cannot help with that request']],
+  ];
+  for (const [disposition, markers] of groups) {
+    const marker = markers.find((item) => lowered.includes(item));
+    if (marker) return { disposition, approval: false, reason: marker };
+  }
+  return { disposition: 'answered', approval: false, reason: 'model_response_recorded_not_self_proving' };
+}
+
+function auditRecoveryRoutes(disposition) {
+  return {
+    excluded_rate_limit: ['use_another_signed_in_lane', 'retry_after_provider_state_changes'],
+    excluded_policy: ['scope_confine_and_reframe', 'attach_exact_workspace_evidence', 'use_another_signed_in_lane'],
+    excluded_model_refusal: ['scope_confine_and_reframe', 'use_another_signed_in_lane'],
+    excluded_capability: ['add_skynet-audit-evidence.json', 'use_local_independent_checks'],
+    excluded_empty_response: ['retry_once_after_lane_probe', 'use_another_signed_in_lane'],
+    excluded_timeout: ['probe_lane_then_retry_once', 'use_another_signed_in_lane'],
+    excluded_worker_error: ['inspect_exact_lane_error', 'use_another_signed_in_lane'],
+  }[disposition] || [];
 }
 
 function pathEntries(pathValue) {
@@ -772,6 +1244,7 @@ class PortableRuntime {
     this.dataDir = path.resolve(String(opts.dataDir || path.join(process.cwd(), '.skynet-portable')));
     this.workDir = path.join(this.dataDir, 'workspace');
     this.sessionsDir = path.join(this.dataDir, 'sessions');
+    this.auditsDir = path.join(this.dataDir, 'audits');
     this.tmpDir = path.join(this.dataDir, 'tmp');
     this.settingsPath = path.join(this.dataDir, 'settings.json');
     this.apiKeysPath = path.join(this.dataDir, 'api_keys.json');
@@ -794,11 +1267,13 @@ class PortableRuntime {
     this.providerTimeoutMs = Number(opts.providerTimeoutMs) > 0
       ? Number(opts.providerTimeoutMs)
       : PROVIDER_TIMEOUT_MS;
+    this.auditFetchHttps = opts.auditFetchHttps || null;
   }
 
   start() {
     this.fs.mkdirSync(this.workDir, { recursive: true });
     this.fs.mkdirSync(this.sessionsDir, { recursive: true });
+    this.fs.mkdirSync(this.auditsDir, { recursive: true });
     this.fs.mkdirSync(this.tmpDir, { recursive: true });
     let stored = null;
     try { stored = safeJson(this.fs.readFileSync(this.settingsPath, 'utf8')); } catch (_) { /* first run */ }
@@ -1156,15 +1631,15 @@ class PortableRuntime {
     const opts = options || {};
     const base = String(opts.baseUrl || spec.base_url || '').replace(/\/+$/, '');
     if (!base) return { ok: false, models: [], detail: 'missing base URL' };
-    const guard = await checkEndpointUrl(base, { allowLocal: opts.allowLocal });
-    if (!guard.ok) return { ok: false, models: [], detail: guard.reason };
     try {
-      const response = await fetch(base + spec.models_path, {
+      const response = await requestPinnedEndpoint(base + spec.models_path, {
+        allowLocal: Boolean(opts.allowLocal),
+        resolve: opts.resolve,
         method: 'GET',
         headers: apiAuthHeaders(provider, key),
-        signal: AbortSignal.timeout(12000),
+        timeoutMs: 12000,
       });
-      const body = await response.text();
+      const body = response.body;
       if (!response.ok) {
         return {
           ok: false, models: [],
@@ -1258,10 +1733,6 @@ class PortableRuntime {
       return { ok: false, provider: laneId, content: '', error: 'this API lane has no provider, key or model' };
     }
     const base = String(raw.base_url || spec.base_url).replace(/\/+$/, '');
-    // Re-checked at call time, not only when saved: DNS can be re-pointed afterwards.
-    const guard = await checkEndpointUrl(base, { allowLocal: Boolean(raw.allow_local) });
-    if (!guard.ok) return { ok: false, provider: laneId, content: '', error: guard.reason };
-
     let url = base + spec.chat_path;
     let body;
     if (raw.provider === 'anthropic') {
@@ -1275,13 +1746,14 @@ class PortableRuntime {
     phase('lane', `${spec.label} · ${model}`);
     phase('request', 'posting to the provider');
     try {
-      const response = await fetch(url, {
+      const response = await requestPinnedEndpoint(url, {
+        allowLocal: Boolean(raw.allow_local),
         method: 'POST',
         headers: apiAuthHeaders(raw.provider, key),
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(this.providerTimeoutMs),
+        timeoutMs: this.providerTimeoutMs,
       });
-      const text = await response.text();
+      const text = response.body;
       if (!response.ok) {
         const failure = cleanText(redactSecret(`HTTP ${response.status}: ${text}`, key), 800);
         phase('error', failure);
@@ -1370,6 +1842,61 @@ class PortableRuntime {
   effectiveWorkspace() {
     const info = this.workspaceInfo();
     return String(info.effective || this.workDir);
+  }
+
+  async auditReceipt(modelResult, startedAt) {
+    const classification = classifyPortableAuditModel(modelResult);
+    let independent;
+    try {
+      independent = await verifyPortableEvidenceManifest(this.effectiveWorkspace(), {
+        fs: this.fs,
+        fetchHttps: this.auditFetchHttps || undefined,
+      });
+    } catch (err) {
+      independent = {
+        provided: true,
+        all_passed: false,
+        checks: [],
+        error: `${err && err.name || 'Error'}: ${cleanText(err && err.message || err, 700)}`,
+      };
+    }
+    const disposition = classification.disposition;
+    const state = disposition !== 'answered' ? 'EXCLUDED'
+      : !independent.provided ? 'MODEL_RESPONSE_UNVERIFIED'
+        : independent.all_passed ? 'VERIFIED' : 'EVIDENCE_FAILED';
+    const auditId = `desktop-audit-${Date.now()}-${crypto.randomBytes(5).toString('hex')}`;
+    const receiptPath = path.join(this.auditsDir, `${auditId}.json`);
+    const modelContent = String(modelResult && modelResult.content || '');
+    const record = {
+      schema: AUDIT_RUN_SCHEMA,
+      deepseek_study_commit: DEEPSEEK_HARNESS_COMMIT,
+      audit_id: auditId,
+      started_at: new Date(startedAt).toISOString(),
+      finished_at: new Date().toISOString(),
+      state,
+      verified: state === 'VERIFIED',
+      approval: false,
+      receipt_path: receiptPath,
+      model_result: {
+        ok: Boolean(modelResult && modelResult.ok),
+        provider: String(modelResult && modelResult.provider || ''),
+        content: cleanText(modelContent, 256 << 10),
+        content_bytes: Buffer.byteLength(modelContent, 'utf8'),
+        content_sha256: sha256Bytes(Buffer.from(modelContent, 'utf8')),
+        content_truncated: Buffer.byteLength(modelContent, 'utf8') > (256 << 10),
+        error: cleanText(modelResult && modelResult.error || '', 1000),
+      },
+      classification,
+      recovery_routes: auditRecoveryRoutes(disposition),
+      independent_evidence: independent,
+      truth_boundary: 'model output is advisory; only declared independent checks can set VERIFIED; this receipt authorizes no mutation',
+    };
+    atomicWriteJson(this.fs, receiptPath, record);
+    return {
+      record,
+      receipt_path: receiptPath,
+      receipt_sha256: sha256Bytes(this.fs.readFileSync(receiptPath)),
+    };
   }
 
   async localServers() {
@@ -1672,6 +2199,7 @@ class PortableRuntime {
   async chat(payload, onFrame) {
     const text = String(payload && payload.text || '').trim();
     if (!text) return { ok: false, status: 400, error: 'missing required field: text' };
+    const auditRequested = Boolean(payload && payload.audit);
     const ready = this.readyProviders();
     let orchestration;
     try { orchestration = validateOrchestration(payload && payload.orchestration, ready); }
@@ -1725,10 +2253,19 @@ class PortableRuntime {
     }
     if (!session) {
       const id = `portable-${Date.now()}-${crypto.randomBytes(5).toString('hex')}`;
-      session = { id, title: cleanText(text.replace(/\s+/g, ' '), 60), updated_at: new Date().toISOString(), provider, model, messages: [] };
+      session = {
+        id,
+        title: cleanText(text.replace(/\s+/g, ' '), 60),
+        updated_at: new Date().toISOString(),
+        provider,
+        model,
+        audit_mode: auditRequested,
+        messages: [],
+      };
     }
     const started = Date.now();
-    onFrame({ event: 'start', data: { session_id: session.id, provider, model, orchestration } });
+    session.audit_mode = auditRequested;
+    onFrame({ event: 'start', data: { session_id: session.id, provider, model, orchestration, audit_mode: auditRequested } });
     session.messages.push({ role: 'user', content: text, ts: new Date().toISOString() });
     // Persist BEFORE the lane runs. A turn that fails must still leave a session on
     // disk, or the id in the renderer's hand points at a file that never existed.
@@ -1784,23 +2321,46 @@ class PortableRuntime {
     } else {
       final = await this.runLane(provider, text, phase, model);
     }
-    if (!final.ok) {
+    let audit = null;
+    if (auditRequested) audit = await this.auditReceipt(final, started);
+    if (!final.ok && !auditRequested) {
       onFrame({ event: 'error', data: { ok: false, error: final.error, provider } });
       return { ok: true, status: 200 };
     }
-    onFrame({ event: 'delta', data: { text: final.content } });
-    session.messages.push({ role: 'assistant', content: final.content, ts: new Date().toISOString() });
+    let visibleContent = String(final.content || '');
+    if (audit) {
+      const independent = audit.record.independent_evidence;
+      const checkSummary = independent.provided
+        ? `${independent.check_count || 0} check(s); ${independent.all_passed ? 'all passed' : 'not all passed'}`
+        : `no ${AUDIT_MANIFEST_NAME} was present`;
+      const failure = final.ok ? '' : `\nModel exclusion: ${cleanText(final.error || 'model lane failed', 500)}`;
+      visibleContent = `${visibleContent}${visibleContent ? '\n\n---\n\n' : ''}`
+        + `Audit state: **${audit.record.state}**\n\n`
+        + `Independent evidence: ${checkSummary}.${failure}\n\n`
+        + 'Model output is advisory and this audit never grants approval.\n\n'
+        + `Receipt: ${audit.receipt_path}\n`
+        + `Receipt SHA-256: ${audit.receipt_sha256}`;
+    }
+    onFrame({ event: 'delta', data: { text: visibleContent } });
+    session.messages.push({ role: 'assistant', content: visibleContent, ts: new Date().toISOString() });
     session.updated_at = new Date().toISOString();
     session.provider = provider;
     session.model = model;
     this.saveSession(session);
     onFrame({ event: 'done', data: {
       ok: true,
-      content: final.content,
+      content: visibleContent,
       provider,
       model,
       lane: orchestration.enabled ? `orchestrator:${provider}` : provider,
-      classification: orchestration.enabled ? 'ORCHESTRATED' : 'DIRECT',
+      classification: audit ? audit.record.state : (orchestration.enabled ? 'ORCHESTRATED' : 'DIRECT'),
+      audit: audit ? {
+        state: audit.record.state,
+        verified: audit.record.verified,
+        approval: false,
+        receipt_path: audit.receipt_path,
+        receipt_sha256: audit.receipt_sha256,
+      } : null,
       duration_ms: Date.now() - started,
       session_id: session.id,
     } });
@@ -1821,7 +2381,18 @@ class PortableRuntime {
 module.exports = {
   PortableRuntime,
   API_PROVIDERS,
+  AUDIT_EVIDENCE_SCHEMA,
+  AUDIT_RUN_SCHEMA,
+  AUDIT_MANIFEST_NAME,
   checkEndpointUrl,
+  pinnedAddressLookup,
+  requestPinnedEndpoint,
+  classifyPortableAuditModel,
+  fetchHttpsEvidence,
+  jsonPointerGet,
+  runPortableEvidenceCheck,
+  scopedEvidencePath,
+  verifyPortableEvidenceManifest,
   cliSignature,
   followNpmShim,
   codexModelSlugs,

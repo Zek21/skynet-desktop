@@ -1,57 +1,61 @@
 # Security
 
-## The unsigned-binary question, stated plainly
+## Unsigned Windows binary
 
-Skynet Desktop releases are **not Authenticode code-signed**. A certificate costs
-$200–900/year and this is an independent project. Windows SmartScreen will therefore warn
-on first run.
+Skynet Desktop 0.1.3 is not Authenticode-signed. Windows SmartScreen may warn because the project has no paid publisher certificate. Treat that as a real trust limitation.
 
-We do not want you to simply click through that warning on trust. The alternative we offer
-is verification: every release publishes a SHA-256, and the complete source that produced
-the binary is in this repository.
-
-### Verify a download
+Verify the installer before running it:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Skynet-Desktop-Setup-0.1.1-x64.exe
+Get-FileHash -Algorithm SHA256 .\Skynet-Desktop-Setup-0.1.3-x64.exe
 ```
 
-Compare the result with the hash on the
-[release page](https://github.com/Zek21/skynet-desktop/releases/latest). If it does not
-match **exactly**, do not run the file — and please open an issue.
+Expected SHA-256:
 
-### Verify the whole chain yourself
-
-```bash
-python tools/skynet_desktop_release_gate.py
+```text
+4fd815622d6fc24c37bb46a611af340b094508ab66a897d3c5a0d5abfcbcf15f
 ```
 
-This runs the same fail-closed gate used to produce a release. It proves the `app.asar`
-contains exactly the reviewed source by hash, that the installer embeds exactly that
-payload, that the Electron runtime matches the pinned upstream build, and that the
-installer genuinely installs, launches and uninstalls with zero residue.
+If it differs, do not run the file. The complete release source is published in this repository.
 
-Approval binds a **source digest** and a **wrapper-config digest** — about 300 KB of
-reviewable text, covering the payload files plus the declarative build config and the NSIS
-install script — rather than a 99 MB opaque binary. The point is that a human reviewer can
-actually read what they are approving.
+## Release verification
 
-## What the app does with your data
+The fail-closed release gate binds:
 
-- No telemetry, no analytics, no crash reporting to us.
-- No backend service of our own.
-- It drives AI command-line tools already installed on your machine, under your own
-  accounts. Those tools communicate with their respective vendors under their own terms.
-- The renderer is context-isolated. Bearer tokens and local sidecar addresses do not cross
-  into the renderer process.
+- the exact source-member set and hashes in `app.asar`;
+- the whole package lock and pinned Electron/electron-builder versions;
+- the declarative wrapper configuration and NSIS include;
+- the two packaged Chrome connector source hashes;
+- the installer’s embedded application and unpacked payload tree;
+- a real install, installed-app UI launch, capability smoke, uninstall, and cleanup audit.
+
+The accepted 0.1.3 release identities are:
+
+```text
+installerSha256     4fd815622d6fc24c37bb46a611af340b094508ab66a897d3c5a0d5abfcbcf15f
+sourceDigest        0c5d6e828e7ad68a7e38f0107339658ca05c538eba7eeadd8a5f618cf0c33b5b
+wrapperConfigDigest eb523503911139e59a7cb3736728b1b1bc27f2d6d67f48ec592d57a415140205
+appAsarSha256       a57dd3ad4f080eb647da1b8f3c505c407a1ca6d9bd39ccb2513ce2bfcd2de567
+```
+
+## Browser-control boundaries
+
+- The attach lane uses port `0` and a disposable `%LOCALAPPDATA%\Skynet\ChromeAttach\Active` profile, never Chrome’s default signed-in profile.
+- The owned lane uses inherited DevTools pipe handles and proves `Browser.getVersion` without opening a TCP listener.
+- A process already running as the same Windows user can potentially poll a live attach endpoint. This residual risk is disclosed rather than hidden.
+- Uninstall must remove the attach/pipe profiles and every Chrome process whose command line is bound to those exact owned roots. The release gate fails if any remain.
+
+## Application data
+
+- No Skynet Desktop telemetry, analytics, or hosted backend.
+- Provider CLIs communicate with their vendors under those vendors’ terms.
+- The Electron renderer is context-isolated; local sidecar bearer tokens are not exposed as ordinary renderer globals.
+- Unknown or unavailable provider state is shown as unknown/unavailable, not synthesized as ready.
 
 ## Reporting a vulnerability
 
-Please open a
-[security advisory](https://github.com/Zek21/skynet-desktop/security/advisories/new)
-rather than a public issue for anything exploitable. For non-sensitive bugs, a normal
-issue is perfect.
+Use a [private GitHub security advisory](https://github.com/Zek21/skynet-desktop/security/advisories/new) for exploitable issues. Use a normal issue for non-sensitive bugs.
 
 ## Supported versions
 
-Only the latest release receives fixes while the project is pre-1.0.
+Only the latest pre-1.0 release receives fixes.

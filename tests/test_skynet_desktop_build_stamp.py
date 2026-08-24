@@ -116,6 +116,17 @@ def test_an_unreadable_git_tree_is_reported_dirty_not_clean():
     assert provenance["commit"] is None
 
 
+def test_git_subprocess_preserves_porcelain_leading_status(monkeypatch):
+    class Result:
+        returncode = 0
+        stdout = " M desktop/main.js\n"
+        stderr = ""
+
+    monkeypatch.setattr(stamp.subprocess, "run", lambda *args, **kwargs: Result())
+
+    assert stamp._git(["status", "--porcelain"], ROOT) == " M desktop/main.js"
+
+
 def test_a_dirty_status_marks_the_members_unclean():
     def runner(args, _root):
         if args[0] == "rev-parse":

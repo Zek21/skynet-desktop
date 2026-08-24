@@ -53,6 +53,9 @@
     bannerRetry: $('bannerRetry'),
     transcript: $('transcript'),
     empty: $('empty'),
+    emptyProviders: $('emptyProviders'),
+    emptyProviderNote: $('emptyProviderNote'),
+    emptySettings: $('emptySettings'),
     turns: $('turns'),
     input: $('input'),
     laneChip: $('laneChip'),
@@ -113,6 +116,7 @@
     sessionId: null,
     sessions: [],
     lanes: [],
+    fleetStatus: 'loading',
     activeLane: null,
     activeModel: null,
     pendingProvider: 'council',
@@ -145,7 +149,8 @@
     { id: 'fast', label: 'Fast', provider: 'codex', detail: 'One reliable model' },
     { id: 'best', label: 'Best', provider: 'council', detail: 'Cross-checked and synthesized' },
     { id: 'code', label: 'Code', provider: 'codex', detail: 'Workspace-aware coding agent' },
-    { id: 'research', label: 'Research', provider: 'council', detail: 'Evidence-focused multi-model run' }
+    { id: 'research', label: 'Research', provider: 'council', detail: 'Evidence-focused multi-model run' },
+    { id: 'audit', label: 'Audit', provider: 'council', detail: 'Model review + independent workspace evidence' }
   ];
 
   var STATUS_GLYPH = {
@@ -372,7 +377,7 @@
       if (fence) {
         var marker = fence[1].charAt(0);
         var lang = fence[2] || '';
-        var closer = new RegExp('^\s*' + marker + '{3,}\s*$');
+        var closer = new RegExp('^\\s*' + marker + '{3,}\\s*$');
         var buf = [];
         i += 1;
         while (i < lines.length && !closer.test(lines[i])) { buf.push(lines[i]); i += 1; }
@@ -886,8 +891,85 @@
     } catch (e) { /* local preference persistence is optional */ }
   }
 
+  var HOME_PROVIDERS = [
+    { id: 'claude', label: 'Claude' },
+    { id: 'codex', label: 'Codex' },
+    { id: 'gemini', label: 'Gemini' },
+    { id: 'ollama', label: 'Ollama' }
+  ];
+
   function modelEnabled(id) {
     return !state.disabledModels[String(id)];
+  }
+
+  function homeProviderFamily(lane) {
+    var identity = [lane.id, lane.label, lane.provider].map(function (value) {
+      return String(value || '').toLowerCase();
+    }).join(' ');
+    if (/\bcodex\b/.test(identity)) return 'codex';
+    if (/\b(?:claude|anthropic)\b/.test(identity)) return 'claude';
+    if (/\bgemini\b/.test(identity)) return 'gemini';
+    if (/\bollama\b/.test(identity)) return 'ollama';
+    return '';
+  }
+
+  function homeProviderLane(id) {
+    var best = null;
+    var bestRank = -1;
+    state.lanes.forEach(function (lane) {
+      if (homeProviderFamily(lane) !== id) return;
+      var ready = statusKey(lane.status) === 'ready';
+      var rank = ready ? (modelEnabled(lane.id) ? 3 : 2) : 1;
+      if (rank > bestRank) {
+        best = lane;
+        bestRank = rank;
+      }
+    });
+    return best;
+  }
+
+  function renderHomeProviders() {
+    if (!el.emptyProviders) return;
+    var usable = 0;
+    HOME_PROVIDERS.forEach(function (provider) {
+      var card = el.emptyProviders.querySelector('[data-provider="' + provider.id + '"]');
+      if (!card) return;
+      var statusNode = card.querySelector('.empty-provider-status');
+      var lane = homeProviderLane(provider.id);
+      var label = 'Checking…';
+      var painted = 'unknown';
+      var detail = '';
+      if (state.fleetStatus === 'unknown') {
+        label = 'Status unavailable';
+      } else if (state.fleetStatus === 'ready') {
+        var status = lane ? statusKey(lane.status) : 'unavailable';
+        if (status === 'ready') {
+          painted = modelEnabled(lane.id) ? 'ready' : 'disabled';
+          label = modelEnabled(lane.id) ? 'Available' : 'Available · turned off';
+          if (modelEnabled(lane.id)) usable += 1;
+        } else {
+          painted = 'unavailable';
+          label = 'Unavailable';
+          detail = lane && lane.reason ? String(lane.reason) :
+            provider.label + ' is not available on this computer right now.';
+        }
+      }
+      card.setAttribute('data-status', painted);
+      card.title = detail;
+      if (statusNode) statusNode.textContent = label;
+    });
+    if (el.emptyProviderNote) {
+      if (state.fleetStatus === 'loading') {
+        el.emptyProviderNote.textContent = 'Checking the providers available on this computer…';
+      } else if (state.fleetStatus === 'unknown') {
+        el.emptyProviderNote.textContent = 'Provider status could not be read. Open Models & fleet to try again.';
+      } else if (usable) {
+        el.emptyProviderNote.textContent = 'Choose a response mode, then describe the outcome you want below.';
+      } else {
+        el.emptyProviderNote.textContent = 'Set up at least one model, then describe the outcome you want below.';
+      }
+    }
+    if (el.emptySettings) el.emptySettings.hidden = state.fleetStatus === 'ready' && usable > 0;
   }
 
   function setModelEnabled(id, enabled) {
@@ -946,14 +1028,7 @@
     return select;
   }
 
-  /**
-   * The control that ends "the CLI is not installed on this PC".
-   *
-   * Two honest outcomes only. If the vendor publishes a platform build we can fetch and
-   * hash-verify, this offers to install it. If they do not — agy ships inside the
-   * Antigravity IDE — it says so and opens the real download page, rather than pretending
-   * to an install it cannot perform.
-   */
+  /** Finish a missing-CLI setup from the portable app when a pinned plan exists. */
   function installControl(lane, id) {
     if (lane.manual_install_url) {
       var open = makeEl('button', 'ghost-btn', 'Get it');
@@ -972,13 +1047,10 @@
       ev.stopPropagation();
       button.disabled = true;
       button.textContent = 'Installing…';
-      // Hundreds of MB from the vendor's own registry: say what is happening rather than
-      // leaving a dead button for a minute.
-      toast('Downloading the ' + (lane.label || id) + ' CLI — this is a few hundred MB.');
+      toast('Downloading the ' + (lane.label || id) + ' CLI — this may take a few minutes.');
       try {
         var res = await api('/cli/install', { method: 'POST', body: JSON.stringify({ lane: id }) });
         if (res && res.ok) {
-          // Installed is not signed in, and the backend already knows the difference.
           toast(res.next_step
             ? (lane.label || id) + ' ' + String(res.version || '') + ' installed. ' + res.next_step
             : (lane.label || id) + ' ' + String(res.version || '') + ' installed and ready.');
@@ -989,32 +1061,57 @@
         toast('Could not install ' + (lane.label || id) + ': ' + errText(e));
       }
       await refreshFleet();
-      await refreshLanes();
     });
     return button;
   }
 
-  /**
-   * "Look again" — re-run discovery, including the expensive package-manager probe.
-   *
-   * This is the button for the case the poll cannot cover: a CLI installed AFTER the app
-   * started. A GUI process keeps the PATH it was launched with, so a normal poll can miss
-   * an install that a full rescan finds immediately.
-   */
+  /** Re-probe the active backend's lanes and current signed-in surfaces. */
+  var fleetRefreshGeneration = 0;
+
+  function beginFleetRefresh() {
+    fleetRefreshGeneration += 1;
+    return fleetRefreshGeneration;
+  }
+
+  function fleetRefreshIsCurrent(generation) {
+    return generation === fleetRefreshGeneration;
+  }
+
   async function rescanClis(button) {
+    var generation = beginFleetRefresh();
     var original = button ? button.textContent : '';
-    if (button) { button.disabled = true; button.textContent = 'Looking…'; }
+    if (button) { button.disabled = true; button.textContent = 'Refreshing…'; }
     try {
       var data = await api('/cli/rescan', { method: 'POST', body: JSON.stringify({}) });
+      if (!fleetRefreshIsCurrent(generation)) return;
       state.lanes = Array.isArray(data.lanes) ? data.lanes : state.lanes;
-      var found = state.lanes.filter(function (l) { return l.installed; }).length;
-      toast(found ? 'Found ' + found + ' CLI' + (found === 1 ? '' : 's') + ' on this PC.' : 'No agent CLI found on this PC yet.');
+      state.fleetStatus = 'ready';
+      state.apiKeys = Array.isArray(data.api_keys) ? data.api_keys : state.apiKeys;
+      state.providers = Array.isArray(data.providers) ? data.providers : state.providers;
+      state.localServers = Array.isArray(data.local_servers) ? data.local_servers : state.localServers;
+      state.workspace = data.workspace || state.workspace;
+      state.encryption = String(data.encryption || state.encryption || '');
+      var ready = state.lanes.filter(function (lane) {
+        return statusKey(lane.status) === 'ready' && String(lane.id || '') !== 'council';
+      }).length;
+      toast(ready
+        ? 'Refreshed: ' + ready + ' registered lane' + (ready === 1 ? '' : 's') + ' ready on this computer.'
+        : 'Refreshed: no registered execution lane is ready on this computer.');
+      sanitizeOrchestration();
       renderModels();
-      await refreshLanes();
+      renderApiKeys();
+      renderWorkspace();
+      renderOrchestration();
+      renderLanePop();
+      paintLane();
+      // /cli/rescan already returns the enriched /models snapshot. Never overwrite it
+      // with bare /lanes rows, which omit model choices, BYOK lanes and capabilities.
     } catch (e) {
-      toast('Rescan failed: ' + errText(e));
+      if (fleetRefreshIsCurrent(generation)) {
+        toast('Lane refresh failed: ' + errText(e));
+      }
     } finally {
-      if (button) { button.disabled = false; button.textContent = original || 'Look again'; }
+      if (button) { button.disabled = false; button.textContent = original || 'Refresh'; }
     }
   }
 
@@ -1025,6 +1122,7 @@
     if (!lanes.length) {
       el.subsList.appendChild(makeEl('div', 'subs-empty', 'No models detected yet.'));
       if (el.subsSummary) el.subsSummary.textContent = '';
+      renderHomeProviders();
       return;
     }
     var on = lanes.filter(function (lane) {
@@ -1083,7 +1181,6 @@
       }
       row.appendChild(text);
 
-      // A missing CLI is a job this app can finish, not a message to hand back.
       if (lane.can_install || lane.manual_install_url) {
         row.appendChild(installControl(lane, id));
       }
@@ -1103,14 +1200,14 @@
       el.subsList.appendChild(row);
     });
 
-    // Installing a CLI in a terminal while this window is open cannot change this
-    // process's PATH, so there has to be a way to ask the app to look again.
+    // The selected backend owns discovery for this machine. Ask it for current lane
+    // truth rather than guessing from this GUI process.
     var footer = makeEl('div', 'subs-row subs-row-action');
     var footerText = makeEl('span', 'subs-text');
     footerText.appendChild(makeEl('span', 'subs-detail',
-      'Installed a CLI just now, or in another folder?'));
+      'Re-probe current Skynet model and CLI lanes.'));
     footer.appendChild(footerText);
-    var rescan = makeEl('button', 'ghost-btn', 'Look again');
+    var rescan = makeEl('button', 'ghost-btn', 'Refresh');
     rescan.type = 'button';
     rescan.addEventListener('click', function (ev) {
       ev.stopPropagation();
@@ -1120,6 +1217,7 @@
     el.subsList.appendChild(footer);
 
     renderLocalServers();
+    renderHomeProviders();
   }
 
   /* A model server already running on this machine should not require a key or a URL
@@ -1166,8 +1264,19 @@
     var path = String(ws.path || '');
     el.workspacePath.textContent = path;
     el.workspacePath.title = path;
+    var locked = ws.locked === true;
     if (el.workspaceState) {
-      el.workspaceState.textContent = ws.source === 'user' ? 'chosen by you' : 'default';
+      el.workspaceState.textContent = locked
+        ? 'fixed for this computer'
+        : (ws.source === 'user' ? 'chosen by you' : 'default');
+    }
+    if (el.workspacePick) {
+      el.workspacePick.hidden = locked;
+      el.workspacePick.disabled = locked;
+    }
+    if (el.workspaceReset) {
+      el.workspaceReset.hidden = locked;
+      el.workspaceReset.disabled = locked;
     }
     if (el.workspaceFacts) {
       el.workspaceFacts.replaceChildren();
@@ -1670,9 +1779,12 @@
   /* Everything the panel shows comes from one read, so lanes, keys, folder and roles
      can never disagree with each other on screen. */
   async function refreshFleet() {
+    var generation = beginFleetRefresh();
     try {
       var data = await api('/models');
+      if (!fleetRefreshIsCurrent(generation)) return false;
       state.lanes = Array.isArray(data.lanes) ? data.lanes : [];
+      state.fleetStatus = 'ready';
       state.apiKeys = Array.isArray(data.api_keys) ? data.api_keys : [];
       state.providers = Array.isArray(data.providers) ? data.providers : [];
       state.localServers = Array.isArray(data.local_servers) ? data.local_servers : [];
@@ -1708,9 +1820,12 @@
       }
       return true;
     } catch (e) {
-      // Fall back to the narrow lane list rather than blanking the panel: a missing
-      // models surface must not read as "no models exist".
-      await refreshLanes();
+      if (fleetRefreshIsCurrent(generation)) {
+        if (!state.lanes.length) state.fleetStatus = 'unknown';
+        if (el.lanePopSub) el.lanePopSub.textContent = 'status unknown';
+        renderHomeProviders();
+        paintLane();
+      }
       return false;
     }
   }
@@ -1873,8 +1988,10 @@
   }
 
   async function refreshLanes() {
+    var generation = beginFleetRefresh();
     try {
       var data = await api('/lanes');
+      if (!fleetRefreshIsCurrent(generation)) return false;
       state.lanes = Array.isArray(data.lanes) ? data.lanes : [];
       if (data.active) {
         state.activeLane = data.active;
@@ -1907,23 +2024,42 @@
      SESSIONS
      ========================================================================== */
 
+  var QA_SESSION_TITLE = /^Reply with exactly:\s*[A-Z][A-Z0-9_:-]{2,}\s*[.!]?$/;
+
+  function isQaSession(s) {
+    return QA_SESSION_TITLE.test(String((s && s.title) || '').trim());
+  }
+
+  function isEmptyUtilitySession(s) {
+    var title = String((s && s.title) || '').trim();
+    return (!title || /^\(empty\)$/i.test(title)) && Number(s && s.messages) === 0;
+  }
+
   function renderSessions() {
     if (!el.sessionList) return;
     el.sessionList.replaceChildren();
+    var hiddenQa = state.sessions.filter(isQaSession).length;
+    var hiddenEmpty = state.sessions.filter(isEmptyUtilitySession).length;
+    var sessions = state.sessions.filter(function (s) {
+      return !isQaSession(s) && !isEmptyUtilitySession(s);
+    });
+    el.sessionList.setAttribute('data-hidden-qa-count', String(hiddenQa));
+    el.sessionList.setAttribute('data-hidden-empty-count', String(hiddenEmpty));
 
-    if (!state.sessions.length) {
+    if (!sessions.length) {
       el.sessionList.appendChild(makeEl('div', 'side-note',
-        'No sessions yet. Start one with New chat.'));
+        'No chats yet. Describe a task below to begin.'));
       return;
     }
 
-    state.sessions.forEach(function (s) {
+    sessions.forEach(function (s) {
       var btn = makeEl('button', 'session');
       btn.type = 'button';
       if (String(s.id) === String(state.sessionId)) btn.classList.add('is-active');
 
-      var title = (s.title === null || s.title === undefined || s.title === '')
-        ? '(empty)' : String(s.title);
+      var rawTitle = (s.title === null || s.title === undefined) ? '' : String(s.title).trim();
+      var title = !rawTitle || rawTitle.toLowerCase() === '(empty)'
+        ? 'Untitled chat' : rawTitle;
       btn.appendChild(makeEl('span', 'session-title', title));
 
       var bits = [];
@@ -1966,8 +2102,9 @@
 
       if (data.provider) state.activeLane = data.provider;
       if (data.model) state.activeModel = data.model;
-      if (data.provider === 'council' && state.activeMode !== 'research') state.activeMode = 'best';
-      if (data.provider === 'codex' && state.activeMode !== 'code') state.activeMode = 'fast';
+      if (data.audit_mode) state.activeMode = 'audit';
+      else if (data.provider === 'council' && state.activeMode !== 'research') state.activeMode = 'best';
+      else if (data.provider === 'codex' && state.activeMode !== 'code') state.activeMode = 'fast';
       state.pendingProvider = null;
       state.pendingModel = null;
       paintLane();
@@ -2075,25 +2212,32 @@
     markSupportShown(today);
   }
 
-  /* Show WHICH bytes are running. The version string alone is not an answer: two payloads
-     once shipped as "0.1.1" with different app.asar hashes, so a crash report could not be
-     mapped to code. buildId is content-derived, so it is unique per payload. A build made
-     from an uncommitted tree is marked, because its commit does not vouch for its bytes. */
+  /* Product chrome carries the release version; exact byte identity remains one hover
+     away for diagnostics. The DOM metadata preserves the same truth for automated proof. */
   function renderBuildIdentity() {
     var node = el.tbAppBuild;
     if (!node) return;
     var id = String(bridge.buildId || '');
-    if (!id) {
-      // Unstamped dev run. Say nothing rather than imply a released build.
+    var version = String(bridge.version || '').trim();
+    if (!version && id) {
+      var match = id.match(/^v?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/);
+      version = match ? match[1] : '';
+    }
+    if (!id || !version) {
+      // An unstamped dev run has no auditable payload identity. Do not imply a release.
       node.hidden = true;
       node.textContent = '';
+      node.removeAttribute('data-build-id');
+      node.removeAttribute('data-source-state');
       return;
     }
     var dirty = bridge.sourceMembersClean !== true;
     node.hidden = false;
-    node.textContent = id;
+    node.textContent = 'v' + version.replace(/^v/i, '');
     node.classList.toggle('is-dirty', dirty);
-    var detail = ['build ' + id];
+    node.setAttribute('data-build-id', id);
+    node.setAttribute('data-source-state', dirty ? 'dirty' : 'clean');
+    var detail = ['Skynet Desktop ' + version, 'build ' + id];
     if (bridge.sourceCommit) detail.push('commit ' + String(bridge.sourceCommit).slice(0, 12));
     if (bridge.sourceDigest) detail.push('payload ' + String(bridge.sourceDigest).slice(0, 16));
     detail.push(dirty ? 'built from an UNCOMMITTED tree' : 'built from a clean tree');
@@ -2211,6 +2355,7 @@
     setStreaming(true);
 
     var payload = { text: text };
+    payload.audit = state.activeMode === 'audit';
     if (state.sessionId) payload.session_id = state.sessionId;
     if (state.pendingProvider) {
       payload.provider = state.pendingProvider;
@@ -2419,6 +2564,9 @@
     if (el.settingsBtn) {
       el.settingsBtn.addEventListener('click', function (ev) { ev.stopPropagation(); openSettings(); });
     }
+    if (el.emptySettings) {
+      el.emptySettings.addEventListener('click', function (ev) { ev.stopPropagation(); openSettings(); });
+    }
     if (el.settingsClose) {
       el.settingsClose.addEventListener('click', function (ev) { ev.stopPropagation(); closeSettings(); });
     }
@@ -2559,6 +2707,7 @@
     autoGrow();
     setStreaming(false);
     renderBuildIdentity();
+    renderHomeProviders();
     renderSupportCard();
     if (el.supportClose) el.supportClose.addEventListener('click', dismissSupportCard);
     refreshHealth();

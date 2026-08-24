@@ -18,9 +18,9 @@
       </button>
       <span class="tb-mark" aria-hidden="true"></span>
       <span class="tb-wordmark">SKYNET</span>
-      <!-- WHICH bytes are running. Two payloads once shipped as "0.1.1", so the version
-           string alone could not triage a crash report; this shows the content-derived
-           build id and carries the full identity in its tooltip. -->
+      <!-- Product chrome shows the release version. The full content-derived build ID,
+           commit, payload digest, and clean/dirty state remain available on hover and in
+           DOM metadata so a developer can still map a report to exact bytes. -->
       <span class="tb-appbuild" id="tbAppBuild" hidden></span>
       <span class="tb-divider" aria-hidden="true"></span>
       <span class="tb-sub" id="tbBuild">desktop</span>
@@ -107,12 +107,34 @@
       <div class="transcript" id="transcript" tabindex="-1">
         <div class="transcript-inner">
 
-          <!-- Design review, round 1: the centre mark and the three suggestion cards were
-               cut. They pushed the composer down into a footer afterthought and made the
-               empty state read as a demo. The action is the subject now. -->
           <section class="empty" id="empty">
-            <h1 class="empty-title">What should Skynet work on?</h1>
-            <p class="empty-sub">Ask anything. Skynet picks the models and shows its work.</p>
+            <div class="empty-kicker">SKYNET DESKTOP</div>
+            <h1 class="empty-title">Your AI tools, one place to work.</h1>
+            <p class="empty-sub">Skynet brings Claude, Codex, Gemini, and Ollama into one workspace, then shows which route answers.</p>
+            <div class="empty-providers" id="emptyProviders" role="list" aria-label="Provider availability on this computer">
+              <div class="empty-provider" data-provider="claude" data-status="unknown" role="listitem">
+                <span class="empty-provider-name">Claude</span>
+                <span class="empty-provider-purpose">Reasoning &amp; writing</span>
+                <span class="empty-provider-status">Checking&#8230;</span>
+              </div>
+              <div class="empty-provider" data-provider="codex" data-status="unknown" role="listitem">
+                <span class="empty-provider-name">Codex</span>
+                <span class="empty-provider-purpose">Coding &amp; agents</span>
+                <span class="empty-provider-status">Checking&#8230;</span>
+              </div>
+              <div class="empty-provider" data-provider="gemini" data-status="unknown" role="listitem">
+                <span class="empty-provider-name">Gemini</span>
+                <span class="empty-provider-purpose">Research &amp; multimodal</span>
+                <span class="empty-provider-status">Checking&#8230;</span>
+              </div>
+              <div class="empty-provider" data-provider="ollama" data-status="unknown" role="listitem">
+                <span class="empty-provider-name">Ollama</span>
+                <span class="empty-provider-purpose">Local models</span>
+                <span class="empty-provider-status">Checking&#8230;</span>
+              </div>
+            </div>
+            <p class="empty-next" id="emptyProviderNote">Checking the providers available on this computer&#8230;</p>
+            <button class="empty-settings" id="emptySettings" type="button" hidden>Set up models</button>
           </section>
 
           <div class="turns" id="turns"></div>

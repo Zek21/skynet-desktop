@@ -473,15 +473,12 @@ function streamSidecarChat(sender, streamId, payload) {
 async function streamBackendChat(sender, streamId, payload) {
   if (backendKind === 'portable') {
     if (!portableRuntime) return Promise.reject(new Error('portable runtime unavailable'));
-    const terminalFrames = [];
     const result = await portableRuntime.chat(payload || {}, (frame) => {
-      if (frame && ['delta', 'done', 'error'].includes(frame.event)) {
-        terminalFrames.push(frame);
-      } else if (!sender.isDestroyed()) {
+      if (!sender.isDestroyed()) {
         sender.send('skynet:chat-frame', { streamId, frame });
       }
     });
-    return { ...result, terminalFrames };
+    return result;
   }
   return streamSidecarChat(sender, streamId, payload);
 }

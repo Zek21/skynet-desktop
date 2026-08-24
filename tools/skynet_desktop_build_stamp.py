@@ -118,7 +118,59 @@ def compute_wrapper_config_digest(
         outer.update(b"\0")
         outer.update(include_hash.encode("ascii"))
         outer.update(b"\0")
-    return outer.hexdigest(), {"buildConfigSha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(), "nsisIncludes": includes}
+    release = package.get("skynetRelease")
+    capabilities = (
+        release.get("installerCapabilities") if isinstance(release, dict) else None
+    )
+    capability_sources: dict[str, str] = {}
+    capability_config_sha256: str | None = None
+    if isinstance(capabilities, dict):
+        capability_canonical = json.dumps(
+            capabilities, sort_keys=True, separators=(",", ":")
+        )
+        capability_config_sha256 = hashlib.sha256(
+            capability_canonical.encode("utf-8")
+        ).hexdigest()
+        outer.update(capability_canonical.encode("utf-8"))
+        outer.update(b"\0")
+        repo_root = source_root.resolve().parent
+        for key in ("connector", "pipeConnector"):
+            descriptor = capabilities.get(key)
+            if not isinstance(descriptor, dict):
+                raise RuntimeError(f"installerCapabilities.{key} is missing")
+            relative = str(descriptor.get("source") or "")
+            declared_hash = str(descriptor.get("sha256") or "").casefold()
+            if not relative or not re.fullmatch(r"[0-9a-f]{64}", declared_hash):
+                raise RuntimeError(f"installerCapabilities.{key} source/hash is invalid")
+            path = (source_root / Path(relative)).resolve()
+            try:
+                path.relative_to(repo_root)
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"installerCapabilities.{key} source escaped repository: {relative}"
+                ) from exc
+            if not path.is_file():
+                raise RuntimeError(
+                    f"installerCapabilities.{key} source is missing: {relative}"
+                )
+            actual_hash = _sha256_file(path)
+            if actual_hash != declared_hash:
+                raise RuntimeError(
+                    f"installerCapabilities.{key} source hash mismatch: {relative}"
+                )
+            capability_sources[relative] = actual_hash
+            outer.update(relative.encode("utf-8"))
+            outer.update(b"\0")
+            outer.update(actual_hash.encode("ascii"))
+            outer.update(b"\0")
+    elif build_config.get("extraResources"):
+        raise RuntimeError("extraResources requires an installerCapabilities contract")
+    return outer.hexdigest(), {
+        "buildConfigSha256": hashlib.sha256(canonical.encode("utf-8")).hexdigest(),
+        "nsisIncludes": includes,
+        "capabilityConfigSha256": capability_config_sha256,
+        "capabilitySources": capability_sources,
+    }
 
 
 def _git(args: list[str], repo_root: Path) -> str:
@@ -131,7 +183,7 @@ def _git(args: list[str], repo_root: Path) -> str:
     )
     if result.returncode != 0:
         raise RuntimeError(f"git {' '.join(args)} failed: {result.stderr.strip()[:200]}")
-    return result.stdout.strip()
+    return result.stdout.rstrip()
 
 
 def git_provenance(repo_root: Path = ROOT, runner: Callable[[list[str], Path], str] = _git) -> dict[str, Any]:
