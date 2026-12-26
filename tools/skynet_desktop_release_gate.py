@@ -43,6 +43,8 @@ INSTALLER_ALLOWLIST_PATH = DESKTOP_ROOT / "release-installer-allowlist.json"
 RULE1_ORDER_ROOT = ROOT / "data" / "lane_advisor_contract" / "cdp_local_evidence" / "rule1_work_orders"
 CODE_SIGNING_EKU = "1.3.6.1.5.5.7.3.3"
 APPLICATION_NAME = "Skynet Desktop.exe"
+# The parent budgets the install, normal uninstall and emergency cleanup separately.
+NSIS_INSTALL_TIMEOUT_S = 480
 # Errors that make the empirical install audit UNSAFE or IMPOSSIBLE to run: the payload could
 # not be extracted, or the bytes on disk are not the bytes the gate verified. Executing an
 # installer in that state would be running an unverified binary, so these -- and ONLY these --
@@ -91,12 +93,12 @@ INSTALLER_CAPABILITY_CONTRACT = {
     "connector": {
         "source": "../tools/chrome_bridge/cdp.py",
         "installedName": "chrome_cdp.py",
-        "sha256": "efa5aff2aa3426c0ba127110825cce9629aaeb7d5569264dc78db26c1fb5a97b",
+        "sha256": "238a17bc65b31a1c5e42ef8f6fecc6a042b2ab30b4ac6705fee023390a016860",
     },
     "pipeConnector": {
         "source": "../tools/chrome_bridge/cdp_pipe.cjs",
         "installedName": "chrome_cdp_pipe.cjs",
-        "sha256": "f2ec4105e60ac5f770431873f8ec059653074e23cc36703a586cd9612a49e352",
+        "sha256": "765c15f25b62426bb84ccde4206609df41a63912f36add52ad262b4b6f7bec37",
     },
     "attachTransport": {
         "mode": "tcp",
@@ -121,7 +123,7 @@ ELECTRON_BUILDER_EXPECTED_EXTRAS = {
 
 # The ONE acceptable byte sequence for desktop/package-lock.json. Reviewing a 64-character
 # digest is possible through the advisor channel; rendering the 127,433-byte file is not.
-PINNED_PACKAGE_LOCK_SHA256 = "0e6d9ad0582147244b52e841be9c2fd90eb344ffd6045e6183a2d93b090e267b"
+PINNED_PACKAGE_LOCK_SHA256 = "0cb40883ac119a3556254b7915bcc94f0492053f6c279f81b994614e71ced8f2"
 
 PINNED_NPM_ARTIFACTS = {
     "electron": {
@@ -314,7 +316,9 @@ def _package_contract_errors(package: dict[str, Any]) -> list[str]:
         # it must stay declared at the reviewed path -- dropping the include would silently
         # change what the wrapper does.
         "nsis_include_not_canonical": nsis.get("include") == "nsis/installer.nsh",
-        "pack_requires_live_gate": scripts.get("pack") == "npm run build:installer && npm run verify:release",
+        "unsigned_release_preflight_not_canonical": scripts.get("verify:unsigned-ready") == "node scripts/unsigned_release_preflight.mjs",
+        "signed_release_scripts_still_exposed": "verify:signed-ready" not in scripts and "build:signed-installer" not in scripts,
+        "pack_requires_live_gate": scripts.get("pack") == "npm run verify:unsigned-ready && npm run build:installer && npm run verify:release",
         # An unsigned release must be unsigned by CONFIGURATION, not merely unforced.
         # forceCodeSigning=False only declines to REQUIRE a signature; electron-builder
         # would still sign if it discovered a certificate. signExecutable=False is the
@@ -1353,11 +1357,28 @@ def _free_local_port() -> int:
 
 
 def _windows_process_rows() -> list[dict[str, Any]]:
-    script = (
-        "Get-CimInstance Win32_Process | "
-        "Select-Object ProcessId,ParentProcessId,ExecutablePath,CreationDate,CommandLine | "
-        "ConvertTo-Json -Compress"
-    )
+    # Win32_Process.CommandLine is arbitrary process-controlled text and can contain C0
+    # control characters. Windows PowerShell 5.1 ConvertTo-Json can emit those characters
+    # literally, producing invalid JSON and aborting the release UI audit before the target
+    # process can be verified. Encode ONLY that untrusted free-form field before JSON
+    # serialization, then decode it after the process envelope has parsed successfully.
+    # Paths and CIM timestamps remain plain text so identity checks stay readable.
+    script = r"""
+$ErrorActionPreference = 'Stop'
+@(
+  Get-CimInstance Win32_Process | ForEach-Object {
+    [ordered]@{
+      ProcessId = [int]$_.ProcessId
+      ParentProcessId = [int]$_.ParentProcessId
+      ExecutablePath = [string]$_.ExecutablePath
+      CreationDate = [string]$_.CreationDate
+      CommandLineBase64 = [Convert]::ToBase64String(
+        [Text.Encoding]::UTF8.GetBytes([string]$_.CommandLine)
+      )
+    }
+  }
+) | ConvertTo-Json -Compress -Depth 3
+"""
     completed = subprocess.run(
         [_powershell(), "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True,
@@ -1371,17 +1392,23 @@ def _windows_process_rows() -> list[dict[str, Any]]:
     payload = json.loads(completed.stdout or "[]")
     if isinstance(payload, dict):
         payload = [payload]
-    return [
-        {
+    rows: list[dict[str, Any]] = []
+    for row in payload:
+        if not isinstance(row, dict) or int(row.get("ProcessId") or 0) <= 0:
+            continue
+        encoded = str(row.get("CommandLineBase64") or "")
+        try:
+            command_line = base64.b64decode(encoded, validate=True).decode("utf-8") if encoded else ""
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise RuntimeError("process-tree probe returned an invalid encoded command line") from exc
+        rows.append({
             "pid": int(row.get("ProcessId") or 0),
             "parent_pid": int(row.get("ParentProcessId") or 0),
             "executable_path": str(row.get("ExecutablePath") or ""),
             "creation_date": str(row.get("CreationDate") or ""),
-            "command_line": str(row.get("CommandLine") or ""),
-        }
-        for row in payload
-        if isinstance(row, dict) and int(row.get("ProcessId") or 0) > 0
-    ]
+            "command_line": command_line,
+        })
+    return rows
 
 
 def _process_tree_rows(
@@ -1721,20 +1748,23 @@ def _launch_audit_application(
         stderr=subprocess.DEVNULL,
         creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
     )
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        if handshake_path.is_file():
-            payload = json.loads(handshake_path.read_text(encoding="utf-8"))
-            if payload.get("nonce") != nonce or payload.get("containment") != "windows_job_object_kill_on_close":
-                raise RuntimeError("audit job wrapper handshake identity mismatch")
-            return wrapper, int(payload["application_pid"]), str(payload["containment"])
-        if wrapper.poll() is not None:
-            raise RuntimeError(f"audit job wrapper exited before handshake ({wrapper.returncode})")
-        time.sleep(0.1)
-    wrapper.kill()
-    wrapper.wait(timeout=10)
-    raise RuntimeError("audit job wrapper did not prove containment within 20 seconds")
-
+    try:
+        deadline = time.monotonic() + 20
+        while time.monotonic() < deadline:
+            if handshake_path.is_file():
+                payload = json.loads(handshake_path.read_text(encoding="utf-8"))
+                if payload.get("nonce") != nonce or payload.get("containment") != "windows_job_object_kill_on_close":
+                    raise RuntimeError("audit job wrapper handshake identity mismatch")
+                return wrapper, int(payload["application_pid"]), str(payload["containment"])
+            if wrapper.poll() is not None:
+                raise RuntimeError(f"audit job wrapper exited before handshake ({wrapper.returncode})")
+            time.sleep(0.1)
+        raise RuntimeError("audit job wrapper did not prove containment within 20 seconds")
+    except BaseException:
+        if wrapper.poll() is None:
+            wrapper.kill()
+        wrapper.wait(timeout=10)
+        raise
 
 def _wait_for_released_file(path: Path, timeout_seconds: float = 20.0) -> bool:
     """Wait until `path` can be opened for exclusive write, i.e. nobody still maps it.
@@ -2339,7 +2369,7 @@ def installed_nsis_payload(installer: Path, policy: dict[str, Any]) -> Iterator[
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL,
-                timeout=240,
+                timeout=NSIS_INSTALL_TIMEOUT_S,
                 check=False,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
@@ -2467,8 +2497,11 @@ def _strict_uninstall_verification(
     # NSIS can finish removing its files before the uninstall registry row and
     # Start Apps catalog converge.  Poll the independently observed shell state
     # long enough for that asynchronous Windows cleanup, without accepting any
-    # residual entry.
-    deadline = time.monotonic() + 90
+    # residual entry.  Observed 2026-09-25 on 0.1.6: files, shortcuts and the
+    # registry row were gone, yet Get-StartApps still listed ai.skynet.desktop at
+    # the old 90 s limit and was clean about 30 s later. That was slow catalog
+    # convergence, not residue, so the window is 180 s. A real leak still fails.
+    deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         shell_state = _powershell_shell_state(shortcut_name)
         uninstall_state = {
@@ -2535,6 +2568,11 @@ def verify_installed_capabilities(
     if not isinstance(contract, dict):
         return {"ok": False, "errors": ["installer_capability_contract_missing"]}
     capability_root = application.parent / Path(str(contract.get("capabilityRoot") or ""))
+    installer_python = shutil.which("python.exe")
+    if not installer_python:
+        local = Path(os.environ.get("LOCALAPPDATA") or Path.home() / "AppData" / "Local")
+        provisioned = local / "Programs" / "Python" / "Python313" / "python.exe"
+        installer_python = str(provisioned) if provisioned.is_file() else sys.executable
     command = [
         sys.executable,
         str(ROOT / "tools" / "skynet_installer_capabilities.py"),
@@ -2544,6 +2582,8 @@ def verify_installed_capabilities(
         str(capability_root),
         "--application",
         str(application),
+        "--python",
+        installer_python,
     ]
     try:
         completed = subprocess.run(
@@ -2589,7 +2629,7 @@ def verify_installer_capability_cleanup(policy: dict[str, Any]) -> dict[str, Any
     roots = [local / "Skynet" / "ChromeAttach", local / "Skynet" / "ChromePipe"]
     shortcut = (
         appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs"
-        / "Skynet Safe CDP Browser.lnk"
+        / "Skynet Tools" / "Safe CDP Browser.lnk"
     )
     errors: list[str] = []
     try:
@@ -2619,6 +2659,260 @@ def verify_installer_capability_cleanup(policy: dict[str, Any]) -> dict[str, Any
     }
 
 
+# Windows Search identity (desktop/RELEASE.md "Windows Search versus CLI"). nsis/installer.nsh
+# creates the exact `Skynet` Start Menu alias for the installed Electron app and removes it on
+# uninstall, and the terminal `skynet` command must stay the CLI. Until 2026-09-25 only a
+# source-text test covered this, so an install that never created the alias, a Search entry
+# launching something else, or an uninstall that leaked the alias all passed silently.
+#
+# Observed live 2026-09-25 on 0.1.6: Windows DEDUPES the two shortcuts that target the same
+# exe, so Get-StartApps and shell:AppsFolder expose ONE entry, "Skynet Desktop"
+# (ai.skynet.desktop), never a separate "Skynet" row. A Search app result activates that
+# AppsFolder item, whose System.Link.TargetParsingPath names the executable it launches, so
+# that target is what gets checked. The real Start-menu query "skynet" showed Best match
+# "Skynet Desktop" (App) above a separate "Command: skynet", and Enter opened the installed
+# Electron window: data/runs/ar_desktop_unsigned_release_20260925/evidence/search_identity/.
+SEARCH_ALIAS_NAME = "Skynet"
+CLI_COMMAND_NAME = "skynet"
+
+
+def _powershell_search_identity_state(
+    alias: str = SEARCH_ALIAS_NAME, command: str = CLI_COMMAND_NAME
+) -> dict[str, Any]:
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$alias = $env:SKYNET_DESKTOP_SEARCH_ALIAS
+$command = $env:SKYNET_DESKTOP_CLI_COMMAND
+$programs = [Environment]::GetFolderPath('Programs')
+$roots = [ordered]@{
+  user_programs = $programs
+  common_programs = [Environment]::GetFolderPath('CommonPrograms')
+}
+$shell = New-Object -ComObject WScript.Shell
+$aliases = @()
+foreach ($kind in $roots.Keys) {
+  $root = [string]$roots[$kind]
+  if (-not $root -or -not (Test-Path -LiteralPath $root)) { continue }
+  foreach ($candidate in @(
+    Get-ChildItem -LiteralPath $root -Filter ($alias + '.lnk') `
+      -File -Recurse -Force -ErrorAction SilentlyContinue
+  )) {
+    $link = $shell.CreateShortcut($candidate.FullName)
+    $aliases += [ordered]@{
+      kind = $kind
+      path = [string]$candidate.FullName
+      directory = [string]$candidate.DirectoryName
+      target = [string]$link.TargetPath
+      arguments = [string]$link.Arguments
+    }
+  }
+}
+$catalog = @()
+$folder = (New-Object -ComObject Shell.Application).NameSpace('shell:AppsFolder')
+foreach ($item in @($folder.Items())) {
+  $name = [string]$item.Name
+  if ($name -like ($alias + '*')) {
+    $catalog += [ordered]@{
+      name = $name
+      app_id = [string]$item.Path
+      target = [string]$item.ExtendedProperty('System.Link.TargetParsingPath')
+    }
+  }
+}
+$commands = @(
+  Get-Command $command -All -ErrorAction SilentlyContinue |
+    ForEach-Object { [ordered]@{ name = [string]$_.Name; type = [string]$_.CommandType; source = [string]$_.Source } }
+)
+$appPaths = @()
+foreach ($hive in @('HKCU:', 'HKLM:')) {
+  $key = $hive + '\Software\Microsoft\Windows\CurrentVersion\App Paths\' + $command + '.exe'
+  if (Test-Path -LiteralPath $key) {
+    $appPaths += [ordered]@{ key = $key; value = [string](Get-ItemProperty -LiteralPath $key).'(default)' }
+  }
+}
+$pathEntries = @()
+foreach ($scope in @('User', 'Machine')) {
+  $value = [Environment]::GetEnvironmentVariable('Path', $scope)
+  if ($value) { $pathEntries += @(([string]$value).Split(';') | Where-Object { $_ }) }
+}
+[ordered]@{
+  user_programs_root = [string]$programs
+  alias_shortcuts = @($aliases)
+  search_catalog = @($catalog)
+  cli_commands = @($commands)
+  cli_app_paths = @($appPaths)
+  path_entries = @($pathEntries)
+} | ConvertTo-Json -Compress -Depth 6
+"""
+    env = os.environ.copy()
+    env["SKYNET_DESKTOP_SEARCH_ALIAS"] = alias
+    env["SKYNET_DESKTOP_CLI_COMMAND"] = command
+    completed = subprocess.run(
+        [_powershell(), "-NoProfile", "-NonInteractive", "-Command", script],
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+        env=env,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if completed.returncode != 0:
+        raise RuntimeError(f"Windows Search identity probe failed: {(completed.stderr or completed.stdout)[-1000:]}")
+    payload = json.loads(completed.stdout or "{}")
+    if not isinstance(payload, dict):
+        raise RuntimeError("Windows Search identity probe returned a non-object")
+    for key in ("alias_shortcuts", "search_catalog", "cli_commands", "cli_app_paths", "path_entries"):
+        value = payload.get(key)
+        # A lone row can serialize as an object; wrap it rather than silently dropping it.
+        payload[key] = value if isinstance(value, list) else ([value] if value else [])
+    return payload
+
+
+def _search_identity_checks(
+    state: dict[str, Any], application: Path, install_root: Path, shortcut_name: str
+) -> dict[str, Any]:
+    target = _norm_windows_path(application.resolve())
+    programs_root = _norm_windows_path(state.get("user_programs_root"))
+    aliases = [row for row in state.get("alias_shortcuts", []) if isinstance(row, dict)]
+    exact_alias = [
+        row for row in aliases
+        if row.get("kind") == "user_programs"
+        and programs_root
+        and _norm_windows_path(row.get("directory")) == programs_root
+        and _norm_windows_path(row.get("target")) == target
+        and not str(row.get("arguments") or "").strip()
+    ]
+    identity_names = {SEARCH_ALIAS_NAME.casefold(), shortcut_name.casefold()}
+    catalog = [
+        row for row in state.get("search_catalog", [])
+        if isinstance(row, dict) and str(row.get("name") or "").casefold() in identity_names
+    ]
+    catalog_to_application = [row for row in catalog if _norm_windows_path(row.get("target")) == target]
+    catalog_elsewhere = [row for row in catalog if _norm_windows_path(row.get("target")) != target]
+    cli_into_install = [
+        row for row in state.get("cli_commands", [])
+        if isinstance(row, dict) and _same_or_descendant_path(row.get("source"), install_root)
+    ]
+    app_path_into_install = [
+        row for row in state.get("cli_app_paths", [])
+        if isinstance(row, dict) and _same_or_descendant_path(
+            _windows_command_executable(row.get("value")) or row.get("value"), install_root
+        )
+    ]
+    path_into_install = [
+        entry for entry in state.get("path_entries", [])
+        if _same_or_descendant_path(entry, install_root)
+    ]
+    errors = []
+    if len(aliases) != 1 or len(exact_alias) != 1:
+        errors.append("windows_search_alias_missing_or_ambiguous")
+    if not catalog_to_application or catalog_elsewhere:
+        errors.append("windows_search_entry_does_not_launch_installed_electron")
+    if cli_into_install:
+        errors.append("terminal_cli_resolves_into_desktop_install")
+    if app_path_into_install:
+        errors.append("terminal_cli_app_path_registered_to_desktop_install")
+    if path_into_install:
+        errors.append("desktop_install_root_added_to_path")
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "exact_alias_shortcuts": exact_alias,
+        "search_catalog_entries": catalog,
+        "cli_commands": [row for row in state.get("cli_commands", []) if isinstance(row, dict)],
+        "cli_app_paths": [row for row in state.get("cli_app_paths", []) if isinstance(row, dict)],
+        "path_entries_into_install": path_into_install,
+    }
+
+
+def verify_windows_search_identity(
+    application: Path, install_root: Path, policy: dict[str, Any], timeout_seconds: float = 30.0
+) -> dict[str, Any]:
+    """While installed: Search launches the installed Electron app and `skynet` stays the CLI."""
+    shortcut_name = str(policy.get("shortcutName") or "")
+    deadline = time.monotonic() + timeout_seconds
+    attempts = 0
+    while True:
+        attempts += 1
+        try:
+            result = _search_identity_checks(
+                _powershell_search_identity_state(), application, install_root, shortcut_name
+            )
+        except Exception as exc:
+            result = {"ok": False, "errors": [f"windows_search_identity_probe_failed:{type(exc).__name__}:{exc}"]}
+        # The AppsFolder catalog converges asynchronously after the shortcut is written.
+        if result.get("ok") or time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+    result["attempts"] = attempts
+    return result
+
+
+def verify_windows_search_alias_absent(
+    install_root: Path | None, policy: dict[str, Any], timeout_seconds: float = 30.0
+) -> dict[str, Any]:
+    """No Search alias or entry may remain that launches the audited install.
+
+    Baseline (``install_root is None``): ANY existing `Skynet` alias makes the audit
+    destructive, because the audited installer overwrites it and its uninstaller deletes it,
+    so it must be absent up front, the same refusal as pre-existing Skynet Desktop shell state.
+    After uninstall, the UNINSTALLER itself must have removed the alias; a leftover is a
+    release defect and fails. The leftover is still swept when it points INSIDE the audited
+    root (the containment rule of _remove_residual_audit_shortcuts) so the next audit is not
+    blocked by it; anything else is reported and never touched.
+    """
+    identity_names = {SEARCH_ALIAS_NAME.casefold(), str(policy.get("shortcutName") or "").casefold()}
+    deadline = time.monotonic() + (0.0 if install_root is None else max(0.0, timeout_seconds))
+    removed: list[str] = []
+    while True:
+        try:
+            state = _powershell_search_identity_state()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "errors": [f"windows_search_residue_probe_failed:{type(exc).__name__}:{exc}"],
+                "removed_residual_aliases": removed,
+            }
+        aliases = [row for row in state.get("alias_shortcuts", []) if isinstance(row, dict)]
+        if install_root is None:
+            residue_aliases = aliases
+            residue_catalog: list[dict[str, Any]] = []
+        else:
+            residue_aliases = [row for row in aliases if _same_or_descendant_path(row.get("target"), install_root)]
+            residue_catalog = [
+                row for row in state.get("search_catalog", [])
+                if isinstance(row, dict)
+                and str(row.get("name") or "").casefold() in identity_names
+                and _same_or_descendant_path(row.get("target"), install_root)
+            ]
+        # The AppsFolder catalog converges asynchronously after the uninstaller runs.
+        if (not residue_aliases and not residue_catalog) or time.monotonic() >= deadline:
+            break
+        time.sleep(1.0)
+    errors = []
+    if residue_aliases and install_root is None:
+        errors.append("windows_search_alias_preexisting")
+    elif residue_aliases:
+        errors.append("windows_search_alias_left_behind")
+        for row in residue_aliases:
+            path = str(row.get("path") or "")
+            if path and _same_or_descendant_path(row.get("target"), install_root):
+                try:
+                    Path(path).unlink()
+                    removed.append(path)
+                except OSError:
+                    continue
+    if residue_catalog:
+        errors.append("windows_search_entry_left_behind")
+    return {
+        "ok": not errors,
+        "errors": errors,
+        "residual_aliases": residue_aliases,
+        "residual_search_entries": residue_catalog,
+        "removed_residual_aliases": removed,
+    }
+
+
 def evaluate_release(
     installer: Path,
     application: Path,
@@ -2635,6 +2929,8 @@ def evaluate_release(
     installer_receipt_finder: Callable[[str], dict[str, Any]] = _find_committed_allowlist_receipt,
     capability_verifier: Callable[[Path, dict[str, Any]], dict[str, Any]] = verify_installed_capabilities,
     capability_cleanup_verifier: Callable[[dict[str, Any]], dict[str, Any]] = verify_installer_capability_cleanup,
+    search_identity_verifier: Callable[[Path, Path, dict[str, Any]], dict[str, Any]] = verify_windows_search_identity,
+    search_alias_absence_verifier: Callable[[Path | None, dict[str, Any]], dict[str, Any]] = verify_windows_search_alias_absent,
 ) -> dict[str, Any]:
     policy = package.get("skynetRelease") if isinstance(package.get("skynetRelease"), dict) else {}
     distribution_mode = str(policy.get("distributionMode") or "")
@@ -2762,7 +3058,16 @@ def evaluate_release(
     # audit REGARDLESS, then fail if any error landed. The one rationale it accepted for skipping
     # is executing an artifact whose integrity is already disproven -- that is EMPIRICAL_AUDIT_BLOCKERS.
     blocking_errors = sorted(set(errors) & EMPIRICAL_AUDIT_BLOCKERS)
+    search_audit: dict[str, Any] = {"ran": False}
+    if not blocking_errors:
+        search_audit["baseline"] = search_alias_absence_verifier(None, policy)
+        if not search_audit["baseline"].get("ok"):
+            # Same refusal as pre-existing Skynet Desktop shell state: auditing over a user's
+            # existing alias would overwrite it on install and delete it on uninstall.
+            errors.append("windows_search_alias_preexisting_state")
+            blocking_errors = ["windows_search_alias_preexisting_state"]
     if blocking_errors:
+        search_audit["blocked_by"] = blocking_errors
         # Record WHY it did not run. An empty dict cannot be told apart from "ran and found nothing".
         install_audit = {"ok": False, "ran": False, "blocked_by": blocking_errors}
         ui_audit = {"ok": False, "ran": False, "blocked_by": blocking_errors}
@@ -2782,6 +3087,12 @@ def evaluate_release(
                     application.parent,
                     Path(installed["root"]),
                     allowed_extra=set(uninstaller_paths),
+                )
+                # Probe Search identity first, while the fresh install is idle, so the
+                # AppsFolder enumeration is not the last shell activity before the
+                # uninstall whose Start catalog convergence is verified below.
+                search_audit["installed"] = search_identity_verifier(
+                    Path(installed["application"]), Path(installed["root"]), policy
                 )
                 ui_audit = ui_auditor(Path(installed["application"]), policy)
                 capability_audit = capability_verifier(
@@ -2803,15 +3114,28 @@ def evaluate_release(
                     errors.append("installed_electron_ui_launch_audit_failed")
                 if not capability_audit.get("ok"):
                     errors.append("installer_capabilities_smoke_failed")
+                install_audit["windows_search_identity"] = search_audit["installed"]
+                if not search_audit["installed"].get("ok"):
+                    errors.append("windows_search_identity_failed")
             install_audit["uninstaller_returncode"] = installed.get("uninstaller_returncode")
             install_audit["uninstall_verification"] = installed.get("uninstall_verification")
             capability_cleanup_audit = capability_cleanup_verifier(policy)
             install_audit["installer_capability_cleanup"] = capability_cleanup_audit
             if not capability_cleanup_audit.get("ok"):
                 errors.append("installer_capability_cleanup_failed")
+            search_audit["cleanup"] = search_alias_absence_verifier(Path(installed["root"]), policy)
+            install_audit["windows_search_alias_cleanup"] = search_audit["cleanup"]
+            if not search_audit["cleanup"].get("ok"):
+                errors.append("windows_search_alias_cleanup_failed")
+            search_audit["ran"] = True
         except Exception as exc:
             ui_audit = {"ok": False, "detail": str(exc)[:1000]}
             errors.append("nsis_install_launch_uninstall_audit_failed")
+    search_audit["ok"] = bool(
+        search_audit.get("ran")
+        and (search_audit.get("installed") or {}).get("ok")
+        and (search_audit.get("cleanup") or {}).get("ok")
+    )
     return {
         "schema": "skynet_desktop_release_gate/6",
         "ok": len(artifacts) == 2 and all(row.get("ok") for row in artifacts) and not errors,
@@ -2829,6 +3153,7 @@ def evaluate_release(
         "installer_capabilities_audit": capability_audit,
         "installer_capability_cleanup_audit": capability_cleanup_audit,
         "ui_launch_audit": ui_audit,
+        "windows_search_identity_audit": search_audit,
         "errors": errors,
     }
 
@@ -2876,8 +3201,31 @@ def cli(argv: list[str] | None = None) -> int:
     if args:
         print(f"error: unrecognized arguments: {' '.join(args)}", file=sys.stderr)
         return 2
-    return main()
+    if os.environ.get("SKYNET_DESKTOP_RELEASE_INNER_PASS") == "1":
+        return main()
+    from tools import skynet_desktop_release_triple_gate as triple
+    passes = int(triple.read_json(triple.POLICY)["default_passes"])
+    triple_gate = ROOT / "tools" / "skynet_desktop_release_triple_gate.py"
+    completed = subprocess.run(
+        [sys.executable, str(triple_gate)],
+        cwd=DESKTOP_ROOT,
+        capture_output=True,
+        text=True,
+        timeout=triple.verification_timeout(passes),
+        check=False,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+    if completed.stdout:
+        sys.stdout.write(completed.stdout)
+    if completed.stderr:
+        sys.stderr.write(completed.stderr)
+    return completed.returncode
 
 
 if __name__ == "__main__":
     raise SystemExit(cli())
+
+
+
+
+

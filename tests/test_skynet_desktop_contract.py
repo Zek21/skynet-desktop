@@ -117,14 +117,14 @@ def test_package_declares_explicit_unsigned_portable_release_with_pinned_capabil
     assert "electron" in package["devDependencies"]
     assert "electron-builder" in package["devDependencies"]
     assert package["productName"] == "Skynet Desktop"
-    assert package["version"] == "0.1.3"
+    assert package["version"] == "0.1.6"
     assert package["scripts"]["dist"] == "electron-builder --win --dir"
     # The canonical build routes through the STAMPING driver. A bare `electron-builder --win`
     # identifies its output by version string alone, which is how two different payloads both
     # shipped as 0.1.1; the driver bakes a content-derived build id into the artifact instead.
     assert package["scripts"]["build:installer"] == "python ../tools/skynet_desktop_build.py"
     assert package["build"]["nsis"]["include"] == "nsis/installer.nsh"
-    assert package["scripts"]["pack"] == "npm run build:installer && npm run verify:release"
+    assert package["scripts"]["pack"] == "npm run verify:unsigned-ready && npm run build:installer && npm run verify:release"
     assert "skynet_desktop_release_gate.py" in package["scripts"]["verify:release"]
     build = package["build"]
     assert build["forceCodeSigning"] is False

@@ -209,7 +209,9 @@ async function main() {
         const busOk = await pingBus();
         ok(`bus (${busUrl}): ${busOk ? 'alive' : 'not running (will spin up lazily)'}`);
     }
-    await checkCapabilities(pythonExe, { provision: true });
+    // Do not change a stranger's Python packages during a public npm install.
+    // Preserve historical provisioning only inside a configured Skynet checkout.
+    await checkCapabilities(pythonExe, { provision: repoOk });
     if (pythonExe) ok('installed. Try `skynet auth-status --json` or `skynet --help`.');
     else warn('installed; informational flags work, but Python-backed commands are unavailable.');
 }

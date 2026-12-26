@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import base64
 import hashlib
 import json
 import os
@@ -120,7 +121,8 @@ def package(**policy_overrides):
         "main": "main.js",
         "scripts": {
             "build:installer": "python ../tools/skynet_desktop_build.py",
-            "pack": "npm run build:installer && npm run verify:release",
+            "verify:unsigned-ready": "node scripts/unsigned_release_preflight.mjs",
+            "pack": "npm run verify:unsigned-ready && npm run build:installer && npm run verify:release",
             "verify:release": "python ../tools/skynet_desktop_release_gate.py",
         },
         "devDependencies": {
@@ -320,6 +322,8 @@ def evaluate(tmp_path: Path, release_package: dict | None = None, **kwargs):
             "residual_profile_roots": [],
             "owned_process_ids": [],
         },
+        "search_identity_verifier": lambda _application, _root, _policy: {"ok": True, "errors": []},
+        "search_alias_absence_verifier": lambda _root, _policy: {"ok": True, "errors": []},
     }
     defaults.update(kwargs)
     return gate.evaluate_release(installer, loose, release_package, **defaults)
@@ -421,6 +425,116 @@ def test_unsigned_release_rejects_signed_or_catalog_artifacts(tmp_path: Path):
     )
     assert result["ok"] is False
     assert all("unsigned_release_contains_unexpected_signing_identity" in row["errors"] for row in result["artifacts"])
+
+
+def test_signed_mode_accepts_a_genuinely_signed_artifact():
+    """The signed lane's POSITIVE path, which no test previously asserted.
+
+    AR-20260804 has never produced a signed artifact, so `_evaluate_artifact`'s
+    signed branch had never returned ok=True anywhere -- in tests or in production.
+    An acceptance gate that has only ever said "no" is indistinguishable from one
+    that can only say "no", and it is the single check standing between a real
+    certificate arriving and a "signed installer delivered" claim.
+
+    Verified live on ZEKE 2026-09-18 against real binaries, which is what makes the
+    fixtures above trustworthy rather than invented: Get-AuthenticodeSignature really
+    does emit status='Valid', and chrome.exe/msedge.exe/node.exe/git.exe/pythonw.exe
+    return signature_type='Authenticode' while notepad.exe/kernel32.dll/explorer.exe
+    return 'Catalog'. Real code-signing EKU is 1.3.6.1.5.5.7.3.3.
+    """
+    result = gate._evaluate_artifact(
+        Path(__file__),
+        "signed",
+        PUBLISHER,
+        {THUMBPRINT},
+        Path(__file__).name,
+        lambda _path: signature(),
+    )
+    assert result["ok"] is True, result["errors"]
+    assert result["errors"] == []
+
+
+@pytest.mark.parametrize(
+    "overrides, expected_error",
+    [
+        # Every status other than the exact literal 'Valid' must fail. 'UnknownError' is
+        # the REAL observed value for a chain that cannot be built (untrusted root):
+        # confirmed on ZEKE 2026-09-18 by signing a non-catalog PE with a throwaway
+        # self-signed PFX via electron-builder's cached signtool.exe -- the probe returned
+        # status='UnknownError', signature_type='Authenticode', subject == issuer.
+        ({"status": "UnknownError"}, "authenticode_status_not_valid"),
+        ({"status": "Unknown"}, "authenticode_status_not_valid"),
+        ({"status": "NotSigned"}, "authenticode_status_not_valid"),
+        ({"status": "HashMismatch"}, "authenticode_status_not_valid"),
+        ({"status": "valid"}, "authenticode_status_not_valid"),
+        # Catalog signing is 'Valid' but NOT embedded in the PE. Windows system binaries
+        # are catalog-signed, so this is a real distinction and not a hypothetical: a
+        # released installer must carry its own embedded signature.
+        ({"signature_type": "Catalog"}, "embedded_authenticode_signature_required"),
+        ({"signature_type": "None"}, "embedded_authenticode_signature_required"),
+        # Identity binding.
+        ({"signer_subject": "CN=Someone Else Entirely"}, "publisher_mismatch"),
+        ({"signer_thumbprint": "F" * 40}, "signer_thumbprint_not_allowlisted"),
+        # A self-signed leaf can be 'Valid' on the machine that minted it. The ticket
+        # explicitly forbids satisfying the signed lane with a self-signed release.
+        (
+            {"signer_subject": "CN=Self", "signer_issuer": "CN=Self",
+             "signer_thumbprint": THUMBPRINT},
+            "self_signed_leaf_rejected",
+        ),
+        ({"enhanced_key_usage_oids": []}, "code_signing_eku_missing"),
+        ({"enhanced_key_usage_oids": ["1.3.6.1.5.5.7.3.1"]}, "code_signing_eku_missing"),
+        ({"timestamper_subject": ""}, "trusted_timestamp_missing"),
+    ],
+)
+def test_signed_mode_rejects_each_defective_signature_individually(overrides, expected_error):
+    """One defect at a time, so each guard is proven to bite on its own.
+
+    The pre-existing signed-mode test asserts only `artifact_signer_mismatch` (the
+    cross-artifact consistency check) and uses `in result["errors"]`, so none of these
+    seven per-artifact conditions had coverage pinning WHICH one fires. A guard that is
+    never individually exercised can be deleted or inverted without failing anything.
+    """
+    result = gate._evaluate_artifact(
+        Path(__file__),
+        "signed",
+        PUBLISHER,
+        {THUMBPRINT},
+        Path(__file__).name,
+        lambda _path: signature(**overrides),
+    )
+    assert result["ok"] is False
+    assert expected_error in result["errors"], result["errors"]
+
+
+def test_signed_mode_rejects_a_wholly_unsigned_artifact_on_every_relevant_ground():
+    """The shipping artifact today is unsigned v0.1.4; the signed lane must refuse it.
+
+    Verified live on ZEKE 2026-09-18 against the installed
+    'Skynet Desktop.exe' (sha256 9F2B7D1B...19C2F, 225,615,872 bytes): the real probe
+    returns status='NotSigned', signature_type='None', and the signed-mode verdict
+    accumulates exactly these six errors.
+    """
+    result = gate._evaluate_artifact(
+        Path(__file__),
+        "signed",
+        PUBLISHER,
+        {THUMBPRINT},
+        Path(__file__).name,
+        lambda _path: unsigned_signature(),
+    )
+    assert result["ok"] is False
+    # Errors accumulate rather than short-circuit, so a single passing sub-check can
+    # never mask the rest.
+    for expected in (
+        "authenticode_status_not_valid",
+        "embedded_authenticode_signature_required",
+        "publisher_mismatch",
+        "signer_thumbprint_not_allowlisted",
+        "code_signing_eku_missing",
+        "trusted_timestamp_missing",
+    ):
+        assert expected in result["errors"], result["errors"]
 
 
 def test_signed_mode_still_rejects_wrong_self_signed_or_mismatched_signer(tmp_path: Path):
@@ -755,6 +869,32 @@ def test_windows_shell_install_checks_bind_shortcuts_registry_and_catalog(tmp_pa
     assert "uninstall_registry_entry_missing_invalid_or_ambiguous" in result["errors"]
 
 
+def test_windows_process_rows_round_trips_control_characters_via_base64(monkeypatch):
+    command_line = "python -c \"print('line1\nline2')\"\n--literal-control=\x01"
+    payload = [{
+        "ProcessId": 4242,
+        "ParentProcessId": 7,
+        "ExecutablePath": r"C:\audit\Skynet Desktop.exe",
+        "CreationDate": "20260922110000.000000+480",
+        "CommandLineBase64": base64.b64encode(command_line.encode("utf-8")).decode("ascii"),
+    }]
+    monkeypatch.setattr(
+        gate.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=0, stdout=json.dumps(payload), stderr=""
+        ),
+    )
+    rows = gate._windows_process_rows()
+    assert rows == [{
+        "pid": 4242,
+        "parent_pid": 7,
+        "executable_path": r"C:\audit\Skynet Desktop.exe",
+        "creation_date": "20260922110000.000000+480",
+        "command_line": command_line,
+    }]
+
+
 def test_cleanup_enumerates_descendants_even_if_root_has_already_exited(monkeypatch):
     rows = {
         pid: {
@@ -856,7 +996,8 @@ def test_candidate_package_explicitly_declares_unsigned_installable_release():
     assert gate._package_contract_errors(candidate) == []
     assert gate.verify_package_lock_identity(candidate, candidate_lock)["ok"] is True
     assert candidate["scripts"]["dist"] == "electron-builder --win --dir"
-    assert candidate["scripts"]["pack"] == "npm run build:installer && npm run verify:release"
+    assert candidate["scripts"]["verify:unsigned-ready"] == "node scripts/unsigned_release_preflight.mjs"
+    assert candidate["scripts"]["pack"] == "npm run verify:unsigned-ready && npm run build:installer && npm run verify:release"
     assert candidate["scripts"]["verify:release"] == "python ../tools/skynet_desktop_release_gate.py"
     assert candidate["build"]["forceCodeSigning"] is False
     assert candidate["build"]["asar"] is True
@@ -1914,7 +2055,7 @@ def test_residual_sweep_removes_only_shortcuts_pointing_into_the_audited_root(tm
     theirs.write_bytes(b"L")
     state = _shell_state(shortcuts=[
         {"kind": "user_desktop", "path": str(mine), "target": str(root / "Skynet Desktop.exe"), "arguments": ""},
-        {"kind": "user_desktop", "path": str(theirs), "target": r"C:\Users\someone\Programs\Skynet Desktop\Skynet Desktop.exe", "arguments": ""},
+        {"kind": "user_desktop", "path": str(theirs), "target": r"C:\Example\Other\Programs\Skynet Desktop\Skynet Desktop.exe", "arguments": ""},
     ])
     monkeypatch.setattr(gate, "_powershell_shell_state", lambda name: state)
     removed = gate._remove_residual_audit_shortcuts(root, "Skynet Desktop")
@@ -2010,11 +2151,13 @@ def test_installed_capability_verifier_requires_exact_ready_set(tmp_path, monkey
         stdout=json.dumps({"summary": {"ready": True, "required": expected}}),
         stderr="",
     )
+    monkeypatch.setattr(gate.shutil, "which", lambda _name: r"C:\Python313\python.exe")
     monkeypatch.setattr(gate.subprocess, "run", lambda *args, **kwargs: completed)
     result = gate.verify_installed_capabilities(
         application, {"installerCapabilities": gate.INSTALLER_CAPABILITY_CONTRACT}
     )
     assert result["ok"] is True
+    assert result["command"][-2:] == ["--python", r"C:\Python313\python.exe"]
     completed.stdout = json.dumps({"summary": {"ready": True, "required": expected[:-1]}})
     result = gate.verify_installed_capabilities(
         application, {"installerCapabilities": gate.INSTALLER_CAPABILITY_CONTRACT}
@@ -2033,3 +2176,74 @@ def test_release_gate_accumulates_capability_smoke_and_cleanup_failures(tmp_path
         capability_cleanup_verifier=lambda _policy: {"ok": False},
     )
     assert "installer_capability_cleanup_failed" in cleanup_failed["errors"]
+
+
+def test_an_installed_application_that_differs_from_the_verified_payload_is_rejected(tmp_path: Path):
+    """The one binding that carries "Authenticode Valid on the installed EXE".
+
+    AR-20260804's acceptance chain requires a valid signature on the installer AND on the
+    installed executable. The gate satisfies the second half WITHOUT re-probing the
+    installed file, and that is deliberately stronger than re-probing: it verifies the
+    signature of the application extracted from the installer, binds the loose build to
+    that embedded copy (installer_application_hash_mismatch), then binds the INSTALLED
+    file to the loose build (installed_application_hash_mismatch, gate ~L2798). Byte
+    identity plus a verified signature on the source beats a second probe, which a
+    different-but-also-valid signature could satisfy.
+
+    That argument rests entirely on the last link, and it was the only binding in the
+    chain with no test: installer_application_hash_mismatch,
+    installer_app_asar_hash_mismatch and artifact_signer_mismatch are each referenced by a
+    test, while installed_application_hash_mismatch was referenced by NONE. The harness
+    injects install_for(loose), so installed == loose always and the comparison can only
+    ever pass -- remove or invert line 2798 and the suite stays green while the gate
+    starts accepting an installed app that is not the payload it verified.
+
+    The installed tree here is a copy of the real one with ONLY the executable's bytes
+    altered, so the failure is attributable to the hash binding and not to a missing file.
+    It is built lazily on context entry because the loose fixtures do not exist until
+    evaluate() creates them.
+    """
+    observed: dict[str, Path] = {}
+
+    @contextlib.contextmanager
+    def install_tampered(_installer: Path, _policy: dict):
+        loose = tmp_path / "win-unpacked" / "Skynet Desktop.exe"
+        installed_root = tmp_path / "installed-elsewhere"
+        shutil.copytree(loose.parent, installed_root)
+        tampered = installed_root / loose.name
+        tampered.write_bytes(loose.read_bytes() + b" tampered after verification")
+        observed["loose"] = loose
+        observed["tampered"] = tampered
+        state = {
+            "root": installed_root,
+            "application": tampered,
+            "installer_returncode": 0,
+        }
+        yield state
+        state["uninstaller_returncode"] = 0
+
+    result = evaluate(tmp_path, install_context=install_tampered)
+
+    assert observed, "the install context never ran, so nothing was proven"
+    assert hashlib.sha256(observed["tampered"].read_bytes()).hexdigest() != hashlib.sha256(
+        observed["loose"].read_bytes()
+    ).hexdigest(), "the fixture must actually differ or it proves nothing"
+    assert result["ok"] is False
+    assert "installed_application_hash_mismatch" in result["errors"], result["errors"]
+    audit = result["nsis_install_audit"]
+    assert audit["installed_application_sha256"] != audit["loose_application_sha256"]
+
+
+def test_the_baseline_release_still_binds_the_installed_application(tmp_path: Path):
+    """The positive half of the pair: installed == loose must NOT raise the mismatch.
+
+    Without this, a guard that always fires would look identical to a working one.
+    """
+    result = evaluate(tmp_path)
+    assert result["ok"] is True, result["errors"]
+    assert "installed_application_hash_mismatch" not in result["errors"]
+    audit = result["nsis_install_audit"]
+    assert audit["installed_application_sha256"] == audit["loose_application_sha256"]
+
+
+

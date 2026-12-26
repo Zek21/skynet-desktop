@@ -23,8 +23,8 @@ UNKNOWN = "unknown"
 
 DEFAULT_CDP_PORTS = (9226, 9222, 9333)
 PILLOW_VERSION = "12.3.0"
-CONNECTOR_SHA256 = "efa5aff2aa3426c0ba127110825cce9629aaeb7d5569264dc78db26c1fb5a97b"
-PIPE_CONNECTOR_SHA256 = "f2ec4105e60ac5f770431873f8ec059653074e23cc36703a586cd9612a49e352"
+CONNECTOR_SHA256 = "238a17bc65b31a1c5e42ef8f6fecc6a042b2ab30b4ac6705fee023390a016860"
+PIPE_CONNECTOR_SHA256 = "765c15f25b62426bb84ccde4206609df41a63912f36add52ad262b4b6f7bec37"
 INSTALL_REQUIRED = (
     "vision",
     "cdp_attach",
@@ -388,7 +388,7 @@ def detect_cdp_pipe(
             ],
             capture_output=True,
             text=True,
-            timeout=45,
+            timeout=120,
             check=False,
             env=env,
         )

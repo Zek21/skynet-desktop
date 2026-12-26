@@ -1,8 +1,8 @@
 {
   "name": "skynet-desktop",
   "productName": "Skynet Desktop",
-  "version": "0.1.3",
-  "description": "Skynet desktop app — the fleet cockpit as a native window, not a terminal and not a browser tab.",
+  "version": "0.1.6",
+  "description": "Native desktop client for local AI command-line tools",
   "main": "main.js",
   "private": true,
   "scripts": {
@@ -10,8 +10,9 @@
     "dist": "electron-builder --win --dir",
     "build:installer": "python ../tools/skynet_desktop_build.py",
     "build:installer:unstamped": "electron-builder --win",
-    "pack": "npm run build:installer && npm run verify:release",
     "stamp": "python ../tools/skynet_desktop_build_stamp.py --json",
+    "verify:unsigned-ready": "node scripts/unsigned_release_preflight.mjs",
+    "pack": "npm run verify:unsigned-ready && npm run build:installer && npm run verify:release",
     "verify:release": "python ../tools/skynet_desktop_release_gate.py"
   },
   "devDependencies": {
@@ -36,12 +37,12 @@
       "connector": {
         "source": "../tools/chrome_bridge/cdp.py",
         "installedName": "chrome_cdp.py",
-        "sha256": "efa5aff2aa3426c0ba127110825cce9629aaeb7d5569264dc78db26c1fb5a97b"
+        "sha256": "238a17bc65b31a1c5e42ef8f6fecc6a042b2ab30b4ac6705fee023390a016860"
       },
       "pipeConnector": {
         "source": "../tools/chrome_bridge/cdp_pipe.cjs",
         "installedName": "chrome_cdp_pipe.cjs",
-        "sha256": "f2ec4105e60ac5f770431873f8ec059653074e23cc36703a586cd9612a49e352"
+        "sha256": "765c15f25b62426bb84ccde4206609df41a63912f36add52ad262b4b6f7bec37"
       },
       "attachTransport": {
         "mode": "tcp",
@@ -54,7 +55,8 @@
         "smokeMethod": "Browser.getVersion",
         "profileRoot": "%LOCALAPPDATA%\\Skynet\\ChromePipe"
       }
-    }
+    },
+    "packageLockSha256": "0cb40883ac119a3556254b7915bcc94f0492053f6c279f81b994614e71ced8f2"
   },
   "build": {
     "appId": "ai.skynet.desktop",

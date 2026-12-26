@@ -17,25 +17,33 @@ def _macro(source: str, name: str) -> str:
     return source[start:end]
 
 
-def test_uninstaller_matches_exact_owned_profile_roots_independent_of_argument_quoting():
+def test_uninstaller_waits_for_only_owned_chrome_profiles():
     source = INSTALLER_INCLUDE.read_text(encoding="utf-8")
     stop_macro = _macro(source, "SkynetStopOwnedChrome")
     uninstall_macro = _macro(source, "customUnInstall")
 
     assert "$$_.Name -eq 'chrome.exe'" in stop_macro
-    assert "'*${SKYNET_ATTACH_ROOT}*'" in stop_macro
-    assert "'*${SKYNET_PIPE_ROOT}*'" in stop_macro
-    assert "--user-data-dir=${SKYNET_ATTACH_ROOT}" not in stop_macro
-    assert "--user-data-dir=${SKYNET_PIPE_ROOT}" not in stop_macro
-    assert "Stop-Process -Id $$_.ProcessId -Force" in stop_macro
-    assert uninstall_macro.count("!insertmacro SkynetStopOwnedChrome") == 2
+    assert "Join-Path $$base 'ChromeAttach'" in stop_macro
+    assert "Join-Path $$base 'ChromePipe'" in stop_macro
+    assert "Stop-Process -Id $$process.ProcessId -Force" in stop_macro
+    assert "AddSeconds(15)" in stop_macro
+    assert "Start-Sleep -Milliseconds 250" in stop_macro
+    assert "$$remaining.Count -gt 0" in stop_macro
+    assert "Stop-Process -Name chrome" not in stop_macro
+    assert "$LOCALAPPDATA\\Google\\Chrome" not in stop_macro
+    assert uninstall_macro.count("!insertmacro SkynetStopOwnedChrome") == 1
 
 
-def test_uninstaller_deletes_only_declared_skynet_capability_roots():
+def test_uninstaller_retries_deleting_only_declared_skynet_capability_roots():
     source = INSTALLER_INCLUDE.read_text(encoding="utf-8")
+    remove_macro = _macro(source, "SkynetRemoveOwnedChromeRoots")
     uninstall_macro = _macro(source, "customUnInstall")
 
-    assert 'RMDir /r "${SKYNET_ATTACH_ROOT}"' in uninstall_macro
-    assert 'RMDir /r "${SKYNET_PIPE_ROOT}"' in uninstall_macro
-    assert 'RMDir "$LOCALAPPDATA\\Skynet"' in uninstall_macro
-    assert "$LOCALAPPDATA\\Google\\Chrome" not in uninstall_macro
+    assert "Join-Path $$base 'ChromeAttach'" in remove_macro
+    assert "Join-Path $$base 'ChromePipe'" in remove_macro
+    assert "Remove-Item -LiteralPath $$root -Recurse -Force" in remove_macro
+    assert "AddSeconds(15)" in remove_macro
+    assert "Start-Sleep -Milliseconds 250" in remove_macro
+    assert "Get-ChildItem -LiteralPath $$base" in remove_macro
+    assert "$LOCALAPPDATA\\Google\\Chrome" not in remove_macro
+    assert uninstall_macro.count("!insertmacro SkynetRemoveOwnedChromeRoots") == 1

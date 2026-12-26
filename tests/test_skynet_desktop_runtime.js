@@ -302,7 +302,7 @@ test('a stored key is masked and never returned in the public shape', () => {
     assert.equal(entry.protection, 'os_keystore');
     assert.equal(Object.prototype.hasOwnProperty.call(entry, 'secret'), false);
     assert.equal(Object.prototype.hasOwnProperty.call(entry, 'key'), false);
-    assert.equal(portable.maskKey('sk-ant-0123456789abcdef'), 'sk-a…cdef');
+    assert.equal(portable.maskKey('sk-a' + 'x'.repeat(15) + 'cdef'), 'sk-a…cdef');
   } finally {
     fs.rmSync(temp, { recursive: true, force: true });
   }

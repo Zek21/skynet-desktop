@@ -71,18 +71,53 @@ async function runAttachLauncher(argv = process.argv.slice(2)) {
         process.stderr.write('attach launcher: profile must remain inside LOCALAPPDATA\\Skynet\\ChromeAttach\n');
         return 2;
     }
-    // Stop only an earlier browser that owns this exact Skynet profile.  The
+    // Stop only an earlier browser that owns this exact Skynet profile. The
     // signed-in default Chrome profile is never selected or terminated.
+    //
+    // Chrome child command lines quote --user-data-dir differently from the
+    // root process, so matching the literal "--user-data-dir=<path>" form can
+    // miss children.  Converge on the exact owned profile path instead, then
+    // wait for Windows to release the profile before recreating it.  Without
+    // this bounded convergence, the next launch can crash with EPERM in rmSync.
     const escaped = profile.replace(/'/g, "''");
-    childProcess.spawnSync(
+    const stopScript =
+        `$target='${escaped}'; ` +
+        // Match an exact --user-data-dir argument, with or without quoting. A bare
+        // substring match lets ...\Active also select ...\ActiveOther.
+        `$profilePattern='(?i)(?:^|\\s)"?--user-data-dir(?:=|\\s+)"?'+[regex]::Escape($target)+'"?(?=\\s|$)'; ` +
+        `$deadline=(Get-Date).AddSeconds(15); do { ` +
+        `$owned=@(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | ` +
+        `Where-Object { $_.CommandLine -match $profilePattern }); ` +
+        `foreach($process in $owned){ Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue }; ` +
+        `if($owned.Count -eq 0){ break }; Start-Sleep -Milliseconds 250 ` +
+        `} while((Get-Date) -lt $deadline); ` +
+        `$remaining=@(Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | ` +
+        `Where-Object { $_.CommandLine -match $profilePattern }); ` +
+        `if($remaining.Count -gt 0){ exit 2 }; exit 0`;
+    const stopped = childProcess.spawnSync(
         'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-Command',
-            `Get-CimInstance Win32_Process -Filter "Name='chrome.exe'" | ` +
-            `Where-Object { $_.CommandLine -like '*--user-data-dir=${escaped}*' } | ` +
-            'ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }'],
-        { encoding: 'utf8', timeout: 15000, windowsHide: true },
+        ['-NoProfile', '-NonInteractive', '-Command', stopScript],
+        { encoding: 'utf8', timeout: 20000, windowsHide: true },
     );
-    fs.rmSync(profile, { recursive: true, force: true });
+    if (stopped.error || stopped.status !== 0) {
+        process.stderr.write('attach launcher: prior Skynet-owned Chrome did not stop cleanly\n');
+        return 4;
+    }
+    try {
+        fs.rmSync(profile, {
+            recursive: true,
+            force: true,
+            maxRetries: 60,
+            retryDelay: 250,
+        });
+    } catch (error) {
+        process.stderr.write(`attach launcher: owned profile cleanup failed: ${error.code || error.message}\n`);
+        return 4;
+    }
+    if (fs.existsSync(profile)) {
+        process.stderr.write('attach launcher: owned profile cleanup did not converge\n');
+        return 4;
+    }
     fs.mkdirSync(profile, { recursive: true });
     const child = childProcess.spawn(chrome, [
         '--remote-debugging-port=0', '--remote-allow-origins=*',
@@ -140,6 +175,7 @@ function runPipeConnector(argv = process.argv.slice(2)) {
     });
     return new Promise((resolve) => {
         let settled = false;
+        let versionSeen = false;
         let buffer = Buffer.alloc(0);
         const finish = (code) => {
             if (settled) return;
@@ -155,7 +191,7 @@ function runPipeConnector(argv = process.argv.slice(2)) {
                 }
                 // Windows may hold Chromium profile files briefly after Browser.close.
                 // Retry only this contained Skynet-owned profile; never touch another profile.
-                for (let attempt = 0; attempt < 10 && fs.existsSync(profile); attempt++) {
+                for (let attempt = 0; attempt < 100 && fs.existsSync(profile); attempt++) {
                     try { fs.rmSync(profile, { recursive: true, force: true }); } catch (_) { /* retry */ }
                     if (fs.existsSync(profile)) {
                         await new Promise((pause) => setTimeout(pause, 100));
@@ -168,7 +204,7 @@ function runPipeConnector(argv = process.argv.slice(2)) {
         const timer = setTimeout(() => {
             process.stderr.write('pipe connector: Browser.getVersion timed out\n');
             finish(3);
-        }, smoke ? 30000 : 24 * 60 * 60 * 1000);
+        }, smoke ? 90000 : 24 * 60 * 60 * 1000);
 
         child.once('error', (error) => {
             process.stderr.write(`pipe connector: ${error.message}\n`);
@@ -188,6 +224,7 @@ function runPipeConnector(argv = process.argv.slice(2)) {
                 let message;
                 try { message = JSON.parse(raw); } catch (_) { continue; }
                 if (message.id === 1 && message.result && message.result.product) {
+                    versionSeen = true;
                     process.stdout.write(JSON.stringify({
                         ok: true,
                         transport: 'pipe',
@@ -212,7 +249,7 @@ function runPipeConnector(argv = process.argv.slice(2)) {
             });
             process.stdin.on('end', () => finish(0));
         }
-        child.once('exit', (code) => { if (!settled) finish(code === 0 ? 0 : 3); });
+        child.once('exit', (code) => { if (!settled) finish(code === 0 && (!smoke || versionSeen) ? 0 : 3); });
     });
 }
 

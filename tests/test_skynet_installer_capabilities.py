@@ -10,15 +10,7 @@ import unittest
 from unittest import mock
 
 
-def _repo_root() -> Path:
-    current = Path(__file__).resolve().parent
-    for candidate in (current, *current.parents):
-        if (candidate / "tools" / "skynet_installer_capabilities.py").is_file():
-            return candidate
-    raise RuntimeError("repository root not found from test path")
-
-
-ROOT = _repo_root()
+ROOT = Path(__file__).resolve().parents[4] if "data" in Path(__file__).parts else Path(__file__).resolve().parents[1]
 CAP_PATH = Path(os.environ.get("SKYNET_CAPABILITIES_PATH", ROOT / "tools" / "skynet_installer_capabilities.py"))
 INSTALL_CJS = Path(os.environ.get("SKYNET_INSTALL_CJS_PATH", ROOT / "Skynet" / "cli" / "install.cjs"))
 PIPE_CONNECTOR_CJS = Path(os.environ.get(
@@ -335,12 +327,15 @@ class TestInstallerAndPackageWiring(unittest.TestCase):
 
     def test_uninstall_and_next_launch_clean_owned_profiles(self):
         self.assertIn("fs.rmSync(profile, { recursive: true, force: true })", self.cjs)
-        self.assertIn('RMDir /r "${SKYNET_ATTACH_ROOT}"', self.nsis)
-        self.assertIn('RMDir /r "${SKYNET_PIPE_ROOT}"', self.nsis)
+        self.assertIn("!insertmacro SkynetStopOwnedChrome", self.nsis)
+        self.assertIn("!insertmacro SkynetRemoveOwnedChromeRoots", self.nsis)
+        self.assertIn("Join-Path $$base 'ChromeAttach'", self.nsis)
+        self.assertIn("Join-Path $$base 'ChromePipe'", self.nsis)
+        self.assertIn("Remove-Item -LiteralPath $$root -Recurse -Force", self.nsis)
 
     def test_npm_postinstall_now_calls_real_provisioning(self):
         self.assertIn("provisionVision(pythonExe", self.install_cjs)
-        self.assertIn("checkCapabilities(pythonExe, { provision: true })", self.install_cjs)
+        self.assertIn("checkCapabilities(pythonExe, { provision: repoOk })", self.install_cjs)
         self.assertIn("if (require.main === module)", self.install_cjs)
         self.assertNotIn("runPipeConnector", self.install_cjs)
         self.assertNotIn("runAttachLauncher", self.install_cjs)

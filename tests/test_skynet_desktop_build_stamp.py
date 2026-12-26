@@ -261,3 +261,56 @@ def test_the_real_repo_stamp_matches_the_gate_member_hashes():
 
     assert len(digest) == 64
     assert set(members) == set(gate.SOURCE_MEMBERS)
+
+
+def test_a_dir_only_build_never_attributes_a_stale_installer_to_itself(tmp_path, monkeypatch):
+    """A `--dir` build produces no installer, so it must not hash whatever is on disk.
+
+    Observed live on ZEKE 2026-09-18 while proving the signed lane end to end: a
+    `--dir --signed` build printed
+        "installerName": "Skynet-Desktop-Setup-0.1.4-x64.exe",
+        "installerSha256": "fabda90ac99b093d0f74a8ff427ef2d106141d392fb9dbf7309980eefc45e699"
+    but built no installer at all. That hash belonged to a TWO-DAY-OLD installer
+    (mtime 2026-09-16T06:14:21) which was itself `NotSigned`. So a signed-lane receipt
+    laundered a stale unsigned artifact as its own output -- exactly the "not proof of
+    complete files" failure AR-20260804 exists to prevent.
+
+    write_attestation's own docstring promises it records what the build ACTUALLY
+    produced; reading back off disk only honours that when this run was supposed to
+    write the artifact.
+    """
+    import tools.skynet_desktop_build as build
+
+    dist = tmp_path / "dist"
+    (dist / "win-unpacked" / "resources").mkdir(parents=True)
+    stale = dist / "Skynet-Desktop-Setup-9.9.9-x64.exe"
+    stale.write_bytes(b"stale unsigned installer from an earlier run")
+    monkeypatch.setattr(build, "DIST_ROOT", dist)
+    monkeypatch.setattr(build, "DESKTOP_ROOT", tmp_path)
+    monkeypatch.setattr(build.build_stamp, "ATTESTATION_PATH", tmp_path / "attestation.json")
+    monkeypatch.setattr(
+        build.build_stamp, "installer_name",
+        lambda *_args, **_kwargs: "Skynet-Desktop-Setup-9.9.9-x64.exe",
+    )
+    stamp = {"version": "9.9.9", "distributionMode": "signed", "buildId": "9.9.9+test"}
+
+    dir_only = build.write_attestation(dict(stamp), installer_expected=False)
+    assert dir_only["installerBuilt"] is False
+    assert dir_only["installerSha256"] is None, "a dir-only build claimed a stale installer hash"
+    assert dir_only["installerBytes"] is None
+    assert dir_only["installerName"] is None
+
+    # The normal installer lane is unchanged: the artifact on disk IS this build's output.
+    full = build.write_attestation(dict(stamp), installer_expected=True)
+    assert full["installerBuilt"] is True
+    assert full["installerSha256"] == build._sha256(stale)
+    assert full["installerBytes"] == stale.stat().st_size
+    assert full["installerName"] == "Skynet-Desktop-Setup-9.9.9-x64.exe"
+
+
+def test_dir_flag_is_what_selects_the_no_installer_attestation():
+    """Pins the wiring, not just the helper: main() must pass installer_expected=not --dir."""
+    source = (Path(__file__).resolve().parents[1] / "tools" / "skynet_desktop_build.py").read_text(
+        encoding="utf-8"
+    )
+    assert "write_attestation(stamp, installer_expected=not args.dir and not args.skip_build)" in source

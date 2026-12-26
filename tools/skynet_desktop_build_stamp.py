@@ -109,7 +109,13 @@ def compute_wrapper_config_digest(
     declared = nsis.get("include")
     candidates = [declared] if isinstance(declared, str) else list(declared or [])
     for relative in sorted(candidates):
-        path = source_root / Path(str(relative))
+        path = (source_root / Path(str(relative))).resolve()
+        try:
+            path.relative_to(source_root.resolve())
+        except ValueError as exc:
+            raise RuntimeError(
+                f"declared nsis include escaped source root: {relative}"
+            ) from exc
         if not path.is_file():
             raise RuntimeError(f"declared nsis include is missing: {relative}")
         include_hash = _sha256_file(path)

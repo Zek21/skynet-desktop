@@ -15,11 +15,11 @@
 !define SKYNET_CDP_CONNECTOR "${SKYNET_CAPABILITY_ROOT}\chrome_cdp.py"
 !define SKYNET_PIPE_CONNECTOR "${SKYNET_CAPABILITY_ROOT}\chrome_cdp_pipe.cjs"
 !define SKYNET_PILLOW_VERSION "12.3.0"
-!define SKYNET_CONNECTOR_SHA256 "efa5aff2aa3426c0ba127110825cce9629aaeb7d5569264dc78db26c1fb5a97b"
-!define SKYNET_PIPE_CONNECTOR_SHA256 "f2ec4105e60ac5f770431873f8ec059653074e23cc36703a586cd9612a49e352"
+!define SKYNET_CONNECTOR_SHA256 "238a17bc65b31a1c5e42ef8f6fecc6a042b2ab30b4ac6705fee023390a016860"
+!define SKYNET_PIPE_CONNECTOR_SHA256 "765c15f25b62426bb84ccde4206609df41a63912f36add52ad262b4b6f7bec37"
 
 !macro SkynetAbortInstall MESSAGE
-  MessageBox MB_ICONSTOP|MB_OK "${MESSAGE}"
+  MessageBox MB_ICONSTOP|MB_OK "${MESSAGE}" /SD IDOK
   SetErrorLevel 2
   Abort
 !macroend
@@ -144,30 +144,41 @@
     !insertmacro SkynetAbortInstall "Chrome pipe transport did not return Browser.getVersion through inherited handles."
   ${EndIf}
 
+  # Windows Search identity is intentionally distinct from the terminal CLI. The
+  # exact "Skynet" Start Menu alias launches Electron, while maintenance launchers
+  # live under Skynet Tools so they do not compete as top-level Search results.
+  CreateShortCut "$SMPROGRAMS\Skynet.lnk" "$INSTDIR\Skynet Desktop.exe"
+  CreateDirectory "$SMPROGRAMS\Skynet Tools"
+
   # A no-terminal supported relaunch route for the explicit attach lane.
-  CreateShortCut "$SMPROGRAMS\Skynet Safe CDP Browser.lnk" "$SYSDIR\cmd.exe" '/d /c "set ELECTRON_RUN_AS_NODE=1&&$\"$INSTDIR\Skynet Desktop.exe$\" $\"${SKYNET_PIPE_CONNECTOR}$\" --cdp-attach-launch --chrome $\"$R2$\" --profile $\"${SKYNET_ATTACH_PROFILE}$\""'
+  CreateShortCut "$SMPROGRAMS\Skynet Tools\Safe CDP Browser.lnk" "$SYSDIR\cmd.exe" '/d /c "set ELECTRON_RUN_AS_NODE=1&&$\"$INSTDIR\Skynet Desktop.exe$\" $\"${SKYNET_PIPE_CONNECTOR}$\" --cdp-attach-launch --chrome $\"$R2$\" --profile $\"${SKYNET_ATTACH_PROFILE}$\""'
 !macroend
 
 !macro SkynetStopOwnedChrome
-  # Match the exact Skynet-owned profile roots anywhere in chrome.exe command
-  # lines. Chrome quotes --user-data-dir for child processes, so requiring the
-  # unquoted argument spelling leaves those owned children alive.
-  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq 'chrome.exe' -and ($$_.CommandLine -like '*${SKYNET_ATTACH_ROOT}*' -or $$_.CommandLine -like '*${SKYNET_PIPE_ROOT}*') } | ForEach-Object { Stop-Process -Id $$_.ProcessId -Force -ErrorAction SilentlyContinue }"`
+  # Stop only chrome.exe processes whose command line names one of the two
+  # installer-owned profile roots. A bounded convergence loop is required:
+  # Chrome children can survive their browser root briefly after Stop-Process.
+  # Reconstruct the roots from LOCALAPPDATA inside PowerShell so usernames
+  # containing quote characters cannot corrupt the command.
+  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$base=Join-Path $$env:LOCALAPPDATA 'Skynet'; $$attach=Join-Path $$base 'ChromeAttach'; $$pipe=Join-Path $$base 'ChromePipe'; $$deadline=(Get-Date).AddSeconds(15); do { $$owned=@(Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq 'chrome.exe' -and ($$_.CommandLine -like ('*'+$$attach+'*') -or $$_.CommandLine -like ('*'+$$pipe+'*')) }); foreach($$process in $$owned){ Stop-Process -Id $$process.ProcessId -Force -ErrorAction SilentlyContinue }; if($$owned.Count -eq 0){ break }; Start-Sleep -Milliseconds 250 } while((Get-Date) -lt $$deadline); $$remaining=@(Get-CimInstance Win32_Process | Where-Object { $$_.Name -eq 'chrome.exe' -and ($$_.CommandLine -like ('*'+$$attach+'*') -or $$_.CommandLine -like ('*'+$$pipe+'*')) }); if($$remaining.Count -gt 0){ exit 2 }; exit 0"`
+  Pop $R0
+  Pop $R1
+!macroend
+
+!macro SkynetRemoveOwnedChromeRoots
+  # File handles can remain briefly after the final owned Chrome process exits.
+  # Retry removal of only the two Skynet-owned roots. Remove the Skynet parent
+  # only when it is empty.
+  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$base=Join-Path $$env:LOCALAPPDATA 'Skynet'; $$roots=@((Join-Path $$base 'ChromeAttach'),(Join-Path $$base 'ChromePipe')); foreach($$root in $$roots){ $$deadline=(Get-Date).AddSeconds(15); do { if(-not (Test-Path -LiteralPath $$root)){ break }; Remove-Item -LiteralPath $$root -Recurse -Force -ErrorAction SilentlyContinue; if(-not (Test-Path -LiteralPath $$root)){ break }; Start-Sleep -Milliseconds 250 } while((Get-Date) -lt $$deadline); if(Test-Path -LiteralPath $$root){ exit 2 } }; if((Test-Path -LiteralPath $$base) -and @(Get-ChildItem -LiteralPath $$base -Force -ErrorAction SilentlyContinue).Count -eq 0){ Remove-Item -LiteralPath $$base -Force -ErrorAction SilentlyContinue }; exit 0"`
   Pop $R0
   Pop $R1
 !macroend
 
 !macro customUnInstall
   !insertmacro SkynetStopOwnedChrome
-  Sleep 1000
-  # One bounded second pass handles children that outlive their browser root.
-  !insertmacro SkynetStopOwnedChrome
-  Sleep 500
-  Delete "$SMPROGRAMS\Skynet Safe CDP Browser.lnk"
-  RMDir /r "${SKYNET_ATTACH_ROOT}"
-  RMDir /r "${SKYNET_PIPE_ROOT}"
-  Sleep 500
-  RMDir /r "${SKYNET_ATTACH_ROOT}"
-  RMDir /r "${SKYNET_PIPE_ROOT}"
-  RMDir "$LOCALAPPDATA\Skynet"
+  Delete "$SMPROGRAMS\Skynet.lnk"
+  Delete "$SMPROGRAMS\Skynet Tools\Safe CDP Browser.lnk"
+  RMDir "$SMPROGRAMS\Skynet Tools"
+  !insertmacro SkynetRemoveOwnedChromeRoots
 !macroend
+

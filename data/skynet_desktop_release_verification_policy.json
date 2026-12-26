@@ -1,0 +1,20 @@
+{
+  "schema": "skynet.desktop.release_verification_policy/1",
+  "minimum_passes": 3,
+  "default_passes": 3,
+  "single_pass_is_diagnostic_only": true,
+  "requirements": {
+    "unsigned_preflight_each_pass": true,
+    "fresh_nsis_install_each_pass": true,
+    "ui_launch_each_pass": true,
+    "windows_search_identity_each_pass": true,
+    "uninstall_cleanup_each_pass": true,
+    "installer_capabilities_each_pass": true,
+    "authenticode_not_signed_each_pass": true,
+    "terminal_skynet_cli_preserved_each_pass": true,
+    "independent_post_pass_residue_probe": true,
+    "cross_pass_artifact_identity_stable": true,
+    "cross_pass_payload_identity_stable": true
+  },
+  "promotion_rule": "A Skynet Desktop unsigned release is promotable only after at least three consecutive full end-to-end passes over the same installer bytes. Any failed pass, signed artifact, identity drift, Search/CLI collision, install/launch/uninstall failure, capability failure, or post-pass residue fails closed and resets promotion credit."
+}
