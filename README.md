@@ -10,34 +10,38 @@ Skynet Desktop puts the `claude`, `codex`, and `agy` command-line agents behind 
 
 ## Download
 
-**[Download Skynet-Desktop-Setup-0.1.3-x64.exe](https://github.com/Zek21/skynet-desktop/releases/latest)** — Windows 10/11, 64-bit, 99,753,337 bytes (about 95 MB).
+**[Download Skynet-Desktop-Setup-0.1.6-x64.exe](https://github.com/Zek21/skynet-desktop/releases/latest)** — Windows 10/11, 64-bit, 99,753,851 bytes (about 95 MB).
 
 The installer is per-user and requires no administrator rights. It installs to `%LOCALAPPDATA%\Programs\Skynet Desktop`.
 
 ### Windows SmartScreen
 
-Version 0.1.3 is not Authenticode-signed. Windows may show “Windows protected your PC” because the publisher has no paid code-signing certificate. That is a real trust limitation, not a malware verdict.
+Version 0.1.6 is unsigned. Windows may display an unknown publisher or SmartScreen warning. Check the SHA-256 before running the installer.
 
 Verify the downloaded bytes before running:
 
 ```powershell
-Get-FileHash -Algorithm SHA256 .\Skynet-Desktop-Setup-0.1.3-x64.exe
+Get-FileHash -Algorithm SHA256 .\Skynet-Desktop-Setup-0.1.6-x64.exe
 ```
 
-Expected SHA-256:
+Expected SHA-256
 
 ```text
-4fd815622d6fc24c37bb46a611af340b094508ab66a897d3c5a0d5abfcbcf15f
+2774857425364baedde46d21d718003d1f7026881cff7ca83b1e3e565bf3fb35
 ```
 
 If the hash differs, do not run the file. If unsigned software is outside your risk tolerance, build from the published source instead.
 
-## What 0.1.3 does
+## Changes in 0.1.6
+
+Silent installation returns an error code if a capability check fails. The Chrome check requires a version response over the inherited pipes. Uninstallation checks both temporary browser profiles and retries cleanup when Windows still holds files.
+
+## Features
 
 - **Portable first run.** The app discovers actual local CLI/provider availability instead of depending on a developer machine manifest.
 - **Clear provider states.** The home screen explains what the product is, which providers it can use, and which lanes are ready, unavailable, or need sign-in.
 - **No QA-session clutter.** First-run views omit empty and test-only leftovers.
-- **Version without build noise.** The normal titlebar shows `0.1.3`; the content-derived build identity remains available in hover/About diagnostics.
+- **Version without build noise.** The normal titlebar shows `0.1.6`; the content-derived build identity remains available in hover/About diagnostics.
 - **Persistent conversations.** Sessions survive app restarts and stream real terminal output into the UI.
 - **Audit mode.** Inspect orchestration activity and real lane state without fabricated ambient activity.
 - **CLI provisioning.** Detects common npm and vendor-install locations and offers bounded installation when a supported CLI is missing.
@@ -71,38 +75,39 @@ That is sponsorship, not equity or investment. No feature is gated behind paymen
 ## Build from source
 
 ```bash
-git clone https://github.com/Zek21/skynet-desktop.git
+git -c core.autocrlf=true clone --branch v0.1.6 https://github.com/Zek21/skynet-desktop.git
 cd skynet-desktop/desktop
 npm ci
+npm run verify:unsigned-ready
 npm run build:installer
 ```
 
-The build uses the pinned local Electron 43.2.0 and electron-builder 26.15.3 packages. Python 3.11+ and Node 20+ are required. The canonical driver embeds a content-derived source identity before packaging.
+On Windows, retain the CRLF checkout shown above. The gate compares the exact bytes of the source and lockfile. The build uses the pinned local Electron 43.2.0 and electron-builder 26.15.3 packages. Python 3.11+ and Node 20+ are required. The canonical driver embeds a content-derived source identity before packaging.
 
 The repository includes the exact Chrome connector sources referenced by `desktop/package.json`; a clone does not depend on files from the private development repository.
 
 ## Verification
 
-The maintainer release gate is fail-closed and proved this exact 0.1.3 artifact through:
+The release gate requires three consecutive Windows passes for the same 0.1.6 installer. Each pass checks the following.
 
-- exact `app.asar` member names and source hashes;
-- package-lock identity and whole-file hash;
-- Electron executable and runtime-tree identity;
-- installer-to-unpacked payload binding;
-- real silent install and Windows shell integration;
-- live installed-app launch over an isolated DevTools port;
-- real Pillow decode, port-0 attach, inherited-pipe, and connector-hash capability checks;
+- exact `app.asar` member names and source hashes.
+- package-lock identity and whole-file hash.
+- Electron executable and runtime-tree identity.
+- installer-to-unpacked payload binding.
+- real silent install and Windows shell integration.
+- live installed-app launch over an isolated DevTools port.
+- real Pillow decode, port-0 attach, inherited-pipe, and connector-hash capability checks.
 - silent uninstall with zero application, shell, isolated-profile, or owned-process residue.
 
 Release approval binds the reviewable payload and wrapper configuration:
 
 ```text
-sourceDigest        0c5d6e828e7ad68a7e38f0107339658ca05c538eba7eeadd8a5f618cf0c33b5b
-wrapperConfigDigest eb523503911139e59a7cb3736728b1b1bc27f2d6d67f48ec592d57a415140205
-appAsarSha256       a57dd3ad4f080eb647da1b8f3c505c407a1ca6d9bd39ccb2513ce2bfcd2de567
+sourceDigest        a0c4514018de61e041c6e6d8d9ce467d9ca67d91b76b061a08b410477db06649
+wrapperConfigDigest feb4ec8d01dcf33723c20e2d0611e63e3684abd5c98afb70b921fe36cc53c7cd
+appAsarSha256       a778b37df1e51f7be4481ba95b2c704d754cffe74e41cb6f921485f026ab0f23
 ```
 
-Run the deterministic source suites with:
+Run these tests from the repository root.
 
 ```bash
 python -m pytest -q
