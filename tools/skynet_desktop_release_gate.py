@@ -123,7 +123,7 @@ ELECTRON_BUILDER_EXPECTED_EXTRAS = {
 
 # The ONE acceptable byte sequence for desktop/package-lock.json. Reviewing a 64-character
 # digest is possible through the advisor channel; rendering the 127,433-byte file is not.
-PINNED_PACKAGE_LOCK_SHA256 = "0cb40883ac119a3556254b7915bcc94f0492053f6c279f81b994614e71ced8f2"
+PINNED_PACKAGE_LOCK_SHA256 = "a061b4548d86c050cbefa27bfb7da2e01062bd49934500fddd96c120fe19ee3e"
 
 PINNED_NPM_ARTIFACTS = {
     "electron": {

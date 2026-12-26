@@ -47,3 +47,12 @@ def test_uninstaller_retries_deleting_only_declared_skynet_capability_roots():
     assert "Get-ChildItem -LiteralPath $$base" in remove_macro
     assert "$LOCALAPPDATA\\Google\\Chrome" not in remove_macro
     assert uninstall_macro.count("!insertmacro SkynetRemoveOwnedChromeRoots") == 1
+
+
+def test_uninstaller_rechecks_both_owned_profiles_and_reports_a_persistent_lock():
+    clean = _macro(INSTALLER_INCLUDE.read_text(encoding="utf-8"), "SkynetRemoveOwnedChromeRoots")
+    assert "$$failed=1" in clean and "exit 2" in clean
+    assert "SkynetCleanupAttempt:" in clean
+    assert "IntOp $R9 $R9 + 1" in clean
+    assert "IntCmp $R9 3 SkynetCleanupFailed SkynetCleanupRetry SkynetCleanupFailed" in clean
+    assert "SetErrorLevel 2" in clean

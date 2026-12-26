@@ -10,7 +10,15 @@ import unittest
 from unittest import mock
 
 
-ROOT = Path(__file__).resolve().parents[4] if "data" in Path(__file__).parts else Path(__file__).resolve().parents[1]
+def _repo_root() -> Path:
+    current = Path(__file__).resolve().parent
+    for candidate in (current, *current.parents):
+        if (candidate / "tools" / "skynet_installer_capabilities.py").is_file():
+            return candidate
+    raise RuntimeError("repository root not found from test path")
+
+
+ROOT = _repo_root()
 CAP_PATH = Path(os.environ.get("SKYNET_CAPABILITIES_PATH", ROOT / "tools" / "skynet_installer_capabilities.py"))
 INSTALL_CJS = Path(os.environ.get("SKYNET_INSTALL_CJS_PATH", ROOT / "Skynet" / "cli" / "install.cjs"))
 PIPE_CONNECTOR_CJS = Path(os.environ.get(

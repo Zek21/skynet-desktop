@@ -169,9 +169,24 @@
   # File handles can remain briefly after the final owned Chrome process exits.
   # Retry removal of only the two Skynet-owned roots. Remove the Skynet parent
   # only when it is empty.
-  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$base=Join-Path $$env:LOCALAPPDATA 'Skynet'; $$roots=@((Join-Path $$base 'ChromeAttach'),(Join-Path $$base 'ChromePipe')); foreach($$root in $$roots){ $$deadline=(Get-Date).AddSeconds(15); do { if(-not (Test-Path -LiteralPath $$root)){ break }; Remove-Item -LiteralPath $$root -Recurse -Force -ErrorAction SilentlyContinue; if(-not (Test-Path -LiteralPath $$root)){ break }; Start-Sleep -Milliseconds 250 } while((Get-Date) -lt $$deadline); if(Test-Path -LiteralPath $$root){ exit 2 } }; if((Test-Path -LiteralPath $$base) -and @(Get-ChildItem -LiteralPath $$base -Force -ErrorAction SilentlyContinue).Count -eq 0){ Remove-Item -LiteralPath $$base -Force -ErrorAction SilentlyContinue }; exit 0"`
+  # Windows can hold profile files beyond a single 15-second cleanup.
+  # A failed removal must still check the second root. Report any persistent failure.
+  Push $R9
+  StrCpy $R9 0
+  SkynetCleanupAttempt:
+  IntOp $R9 $R9 + 1
+  nsExec::ExecToStack `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command "$$base=Join-Path $$env:LOCALAPPDATA 'Skynet'; $$roots=@((Join-Path $$base 'ChromeAttach'),(Join-Path $$base 'ChromePipe')); $$failed=0; foreach($$root in $$roots){ $$deadline=(Get-Date).AddSeconds(15); do { if(-not (Test-Path -LiteralPath $$root)){ break }; Remove-Item -LiteralPath $$root -Recurse -Force -ErrorAction SilentlyContinue; if(-not (Test-Path -LiteralPath $$root)){ break }; Start-Sleep -Milliseconds 250 } while((Get-Date) -lt $$deadline); if(Test-Path -LiteralPath $$root){ $$failed=1 } }; if($$failed){ exit 2 }; if((Test-Path -LiteralPath $$base) -and @(Get-ChildItem -LiteralPath $$base -Force -ErrorAction SilentlyContinue).Count -eq 0){ Remove-Item -LiteralPath $$base -Force -ErrorAction SilentlyContinue }; exit 0"`
   Pop $R0
   Pop $R1
+  StrCmp $R0 "0" SkynetCleanupDone
+  IntCmp $R9 3 SkynetCleanupFailed SkynetCleanupRetry SkynetCleanupFailed
+  SkynetCleanupRetry:
+    Sleep 1000
+    Goto SkynetCleanupAttempt
+  SkynetCleanupFailed:
+    SetErrorLevel 2
+  SkynetCleanupDone:
+  Pop $R9
 !macroend
 
 !macro customUnInstall
